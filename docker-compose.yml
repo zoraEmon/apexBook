@@ -1,0 +1,44 @@
+services:
+  # Backend API Service
+  server:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    container_name: apexbook-server
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    environment:
+      - PORT=3001
+      - NODE_ENV=development
+      - TIMEZONE=Asia/Manila
+      - DATABASE_PATH=/app/server/data/apexbook.db
+      - CLIENT_ORIGIN=http://localhost:5173
+    volumes:
+      # PERSISTENCE: Maps host directory to container data directory
+      # This ensures appointments survive even if container is destroyed
+      - ./server/data:/app/server/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:3001/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # Frontend Web Client
+  client:
+    build:
+      context: .
+      dockerfile: client/Dockerfile
+    container_name: apexbook-client
+    restart: unless-stopped
+    ports:
+      - "5173:5173"
+    environment:
+      - VITE_API_URL=http://localhost:3001
+    depends_on:
+      server:
+        condition: service_healthy
+
+networks:
+  default:
+    name: apexbook-network

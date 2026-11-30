@@ -1,0 +1,77 @@
+{
+  "name": "apexbook_booking_assistant",
+  "version": "1.0.0",
+  "description": "OpenClaw conversational booking assistant for ApexBook SME scheduling portal",
+  "tools": [
+    {
+      "name": "apexbook_get_catalog",
+      "description": "Retrieve the full list of available SME services, durations in minutes, rates in Philippine Pesos (₱), and qualified specialists.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "apexbook_check_availability",
+      "description": "Check real-time open 30-minute booking slots for a requested date, service, and optional specialist.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "date": {
+            "type": "string",
+            "description": "Date in YYYY-MM-DD format (Asia/Manila time)."
+          },
+          "serviceId": {
+            "type": "string",
+            "description": "The service ID (e.g. 'srv-01')."
+          },
+          "specialistId": {
+            "type": "string",
+            "description": "Optional specialist ID or 'ANY' to load-balance across available staff."
+          }
+        },
+        "required": ["date", "serviceId"]
+      }
+    },
+    {
+      "name": "apexbook_create_booking",
+      "description": "Atomically book an appointment on the shared schedule and return an APX-XXX reference code.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "serviceId": { "type": "string" },
+          "specialistId": { "type": "string" },
+          "date": { "type": "string", "description": "YYYY-MM-DD" },
+          "startTime": { "type": "string", "description": "HH:mm in 24-hour format (e.g. '09:30')" },
+          "customerName": { "type": "string" },
+          "customerPhone": { "type": "string", "description": "11-digit Philippine mobile starting with 09 (e.g. '09171234567')" },
+          "notes": { "type": "string" }
+        },
+        "required": ["serviceId", "specialistId", "date", "startTime", "customerName", "customerPhone"]
+      }
+    },
+    {
+      "name": "apexbook_lookup_or_cancel",
+      "description": "Lookup an existing booking's status or cancel it to free up the time slot using the reference code and customer mobile number.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["lookup", "cancel"]
+          },
+          "referenceCode": {
+            "type": "string",
+            "description": "Unique 6-character code (e.g. 'APX-49B')"
+          },
+          "customerPhone": {
+            "type": "string",
+            "description": "11-digit Philippine mobile number for identity verification"
+          }
+        },
+        "required": ["action", "referenceCode", "customerPhone"]
+      }
+    }
+  ]
+}
