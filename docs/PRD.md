@@ -102,8 +102,8 @@ To keep this Tier 1 system fast, reliable, and free of bloat, the AI **must not*
 ---
 
 ## 6. Acceptance Criteria (Definition of Done)
-* [ ] **Cross-Channel Slot Sync:** Booking a slot via OpenClaw immediately grays out that slot in the open Web Customer View and displays it in Admin View with an `OpenClaw AI` badge within `< 1.5s`.
-* [ ] **Zero Double-Bookings:** Concurrent booking attempts from Web and OpenClaw for the same specialist and overlapping time window result in one `APX-XXX` confirmation and one conflict recovery suggestion.
-* [ ] **Dynamic Slot Release:** Marking an appointment `Cancelled` in Admin View (or cancelling via OpenClaw) immediately re-opens that time slot for new bookings.
-* [ ] **Live Revenue Calculation:** Admin KPI cards dynamically recalculate daily revenue (`₱`) and booking counts when statuses change (`Cancelled` and `No-Show` excluded from revenue).
-* [ ] **1-Click Demo Reset:** Resetting demo data restores the exact 4 services, 3 specialists, and 7 seed appointments cleanly.
+* [x] **Cross-Channel Slot Sync:** Booking a slot via OpenClaw immediately grays out that slot in the open Web Customer View and displays it in Admin View with an `OpenClaw AI` badge within `< 1.5s`.
+* [x] **Zero Double-Bookings:** Concurrent booking attempts from Web and OpenClaw for the same specialist and overlapping time window result in one `APX-XXX` confirmation and one conflict recovery suggestion.
+* [x] **Dynamic Slot Release:** Marking an appointment `Cancelled` in Admin View (or cancelling via OpenClaw) immediately re-opens that time slot for new bookings.
+* [x] **Live Revenue Calculation:** Admin KPI cards dynamically recalculate daily revenue (`₱`) and booking counts when statuses change (`Cancelled` and `No-Show` excluded from revenue).
+* [x] **1-Click Demo Reset:** Resetting demo data restores the exact 4 services, 3 specialists, and 7 seed appointments cleanly.
