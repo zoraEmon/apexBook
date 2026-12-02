@@ -1,23 +1,145 @@
+/**
+ * @file bookingService.ts
+ * @description Core transactional booking service for ApexBook.
+ * Serializes concurrent multi-channel writes (Web Portal + OpenClaw Bot) using an async mutex
+ * paired with SQLite `BEGIN IMMEDIATE` transactions, enforces all domain validation rules
+ * (FR-01, FR-02, FR-03, NFR-03), and broadcasts real-time SSE updates upon commit.
+ *
+ * Architecture Role: Service Tier — Atomic Concurrency & State Mutation Manager.
+ * Target Timezone: Asia/Manila (UTC+8)
+ * Currency Standard: Philippine Peso (₱)
+ * Reference Code Format: APX-XXX
+ */
+
 import { Mutex } from "async-mutex";
 import { v4 as uuidv4 } from "uuid";
 import { getDatabase } from "../db/database.js";
 import { eventBus } from "./eventBus.js";
 import {
   getAvailableSlots,
+  isPastManilaDate,
+  isSpecialistEligibleForService,
   minutesToTime,
   selectBestSpecialist,
   timeToMinutes
 } from "./slotEngine.js";
 import {
+  ApiErrorCode,
   Appointment,
+  BookingSource,
   BookingStatus,
-  CreateAppointmentRequest,
-  ServiceItem,
-  Specialist
+  CreateAppointmentRequest
 } from "@apexbook/shared";
+import { CONFIG } from "../config.js";
 
+/**
+ * Raw SQLite row shape for records in the `services` table.
+ */
+interface DBServiceRow {
+  /** Service slug ID. */
+  id: string;
+  /** Duration in minutes (30, 60, or 90). */
+  duration_minutes: number;
+}
+
+/**
+ * Raw SQLite row shape for records in the `appointments` table.
+ */
+export interface DBAppointmentRecord {
+  /** Internal UUIDv4 primary key. */
+  id: string;
+  /** Public APX-XXX reference code. */
+  reference_code: string;
+  /** Foreign key referencing services.id. */
+  service_id: string;
+  /** Foreign key referencing specialists.id. */
+  specialist_id: string;
+  /** Calendar date YYYY-MM-DD (Asia/Manila). */
+  date: string;
+  /** 24-hour start time (HH:mm). */
+  start_time: string;
+  /** 24-hour end time (HH:mm). */
+  end_time: string;
+  /** Customer full name. */
+  customer_name: string;
+  /** 11-digit PH mobile number (09XXXXXXXXX). */
+  customer_phone: string;
+  /** Optional customer notes (nullable in SQLite). */
+  notes: string | null;
+  /** Lifecycle status. */
+  status: BookingStatus;
+  /** Booking origin channel. */
+  source: BookingSource;
+  /** ISO-8601 UTC timestamp. */
+  created_at: string;
+}
+
+/**
+ * Structured domain error thrown by BookingService and serialized cleanly by Express routes.
+ */
+export class BookingServiceError extends Error {
+  /** HTTP status code to return to the caller (e.g., 400, 403, 404, 409, 422). */
+  public readonly statusCode: number;
+  /** Machine-readable API error code. */
+  public readonly error: ApiErrorCode;
+  /** Optional alternative start times provided on 409 ERR_SLOT_TAKEN conflicts. */
+  public readonly suggestedSlots?: string[];
+
+  /**
+   * Creates a typed BookingServiceError.
+   *
+   * @param {number} statusCode - HTTP status code.
+   * @param {ApiErrorCode} error - Canonical error code.
+   * @param {string} message - Human-readable error message.
+   * @param {string[]} [suggestedSlots] - Up to 3 nearest open slot start times for conflict recovery.
+   */
+  constructor(
+    statusCode: number,
+    error: ApiErrorCode,
+    message: string,
+    suggestedSlots?: string[]
+  ) {
+    super(message);
+    this.name = "BookingServiceError";
+    this.statusCode = statusCode;
+    this.error = error;
+    this.suggestedSlots = suggestedSlots;
+  }
+}
+
+/** Exclusive in-process mutex ensuring serialized write execution across concurrent requests. */
 const bookingMutex = new Mutex();
 
+/**
+ * Maps a raw SQLite `appointments` row into the shared camelCase `Appointment` domain model.
+ *
+ * @param {DBAppointmentRecord} row - Raw SQLite row.
+ * @returns {Appointment} Strongly typed Appointment object.
+ */
+export function mapAppointmentRow(row: DBAppointmentRecord): Appointment {
+  return {
+    id: row.id,
+    referenceCode: row.reference_code,
+    serviceId: row.service_id,
+    specialistId: row.specialist_id,
+    date: row.date,
+    startTime: row.start_time,
+    endTime: row.end_time,
+    customerName: row.customer_name,
+    customerPhone: row.customer_phone,
+    notes: row.notes || undefined,
+    status: row.status,
+    source: row.source,
+    createdAt: row.created_at
+  };
+}
+
+/**
+ * Generates a unique-candidate 6-character booking reference code formatted as `APX-XXX`.
+ * Excludes visually ambiguous characters (0, O, 1, I) per ARCHITECTURE.md Section 3.3.
+ *
+ * @returns {string} Candidate booking reference code (e.g., "APX-84B").
+ */
 function generateReferenceCode(): string {
   const chars = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
   let suffix = "";
@@ -27,105 +149,194 @@ function generateReferenceCode(): string {
   return `APX-${suffix}`;
 }
 
+/**
+ * Service encapsulating atomic appointment creation and lifecycle status transitions.
+ */
 export class BookingService {
+  /**
+   * Atomically validates, locks, and persists a new customer appointment.
+   *
+   * Acquires the exclusive booking mutex and executes validation + insertion inside a
+   * SQLite `BEGIN IMMEDIATE` transaction so concurrent Web and OpenClaw requests can never
+   * double-book an overlapping specialist interval.
+   *
+   * @param {CreateAppointmentRequest} payload - Validated booking creation request.
+   * @returns {Promise<Appointment>} Persisted Appointment with generated `APX-XXX` reference code.
+   * @throws {BookingServiceError} 400 (operating hours/interval), 404 (service not found),
+   *   409 (slot taken with nearest `suggestedSlots`), or 422 (past date / specialist ineligible).
+   */
   static async createBooking(payload: CreateAppointmentRequest): Promise<Appointment> {
     return await bookingMutex.runExclusive(async () => {
       const db = getDatabase();
 
-      // 1. Validate service existence
-      const serviceRow = db.prepare("SELECT * FROM services WHERE id = ?").get(payload.serviceId) as any;
-      if (!serviceRow) {
-        throw { statusCode: 404, message: `Service ${payload.serviceId} not found.` };
+      // 1. Reject bookings on past calendar dates relative to Asia/Manila (NFR-03)
+      if (isPastManilaDate(payload.date)) {
+        throw new BookingServiceError(
+          422,
+          "ERR_PAST_DATE",
+          `Cannot book an appointment on a past date (${payload.date}). Please select today or a future date.`
+        );
       }
-      const durationMinutes = serviceRow.duration_minutes as number;
 
-      // 2. Compute candidate end time
+      // 2. Validate that the requested service exists in the catalog
+      const serviceRow = db
+        .prepare("SELECT id, duration_minutes FROM services WHERE id = ?")
+        .get(payload.serviceId) as DBServiceRow | undefined;
+
+      if (!serviceRow) {
+        throw new BookingServiceError(
+          404,
+          "SERVICE_NOT_FOUND",
+          `Service ${payload.serviceId} not found.`
+        );
+      }
+      const durationMinutes = serviceRow.duration_minutes;
+
+      // 3. Enforce specialist qualification when a specific specialist is requested (FR-03)
+      if (
+        payload.specialistId !== "ANY" &&
+        !isSpecialistEligibleForService(payload.serviceId, payload.specialistId)
+      ) {
+        throw new BookingServiceError(
+          422,
+          "ERR_SPECIALIST_INELIGIBLE",
+          `Specialist ${payload.specialistId} is not qualified to perform service ${payload.serviceId}.`
+        );
+      }
+
+      // 4. Validate 30-minute interval alignment and operating hours closing boundary (FR-01, TC-03)
       const startMinutes = timeToMinutes(payload.startTime);
       const endMinutes = startMinutes + durationMinutes;
+      const { START_MINUTES, END_MINUTES, SLOT_INTERVAL } = CONFIG.BUSINESS_HOURS;
 
-      // Validate boundary
-      if (endMinutes > 1080 || startMinutes < 540) {
-        throw { statusCode: 400, message: "Requested time is outside business operating hours (09:00 - 18:00)." };
+      if (startMinutes % SLOT_INTERVAL !== 0) {
+        throw new BookingServiceError(
+          400,
+          "ERR_INVALID_SLOT_INTERVAL",
+          "Start time must be aligned to 30-minute increments (e.g., 09:00, 09:30)."
+        );
       }
 
-      // 3. Evaluate availability
-      const slots = getAvailableSlots(payload.date, payload.serviceId, durationMinutes, payload.specialistId);
-      const targetSlot = slots.find((s) => s.startTime === payload.startTime);
+      if (startMinutes < START_MINUTES || endMinutes > END_MINUTES) {
+        throw new BookingServiceError(
+          400,
+          "ERR_EXCEEDS_OPERATING_HOURS",
+          "Requested time exceeds business operating hours (09:00 - 18:00 Asia/Manila)."
+        );
+      }
 
-      if (!targetSlot || !targetSlot.available || targetSlot.availableSpecialistIds.length === 0) {
-        // Find up to 3 nearest available alternative slots
-        const suggestedSlots = slots
-          .filter((s) => s.available)
-          .map((s) => s.startTime)
-          .slice(0, 3);
+      // 5. Execute availability re-check and INSERT atomically inside SQLite BEGIN IMMEDIATE transaction
+      const executeAtomicInsert = db.transaction((): Appointment => {
+        const slots = getAvailableSlots(
+          payload.date,
+          payload.serviceId,
+          durationMinutes,
+          payload.specialistId
+        );
+        const targetSlot = slots.find((s) => s.startTime === payload.startTime);
 
-        throw {
-          statusCode: 409,
-          error: "ERR_SLOT_TAKEN",
-          message: "The requested time slot is no longer available.",
-          suggestedSlots
+        if (!targetSlot || !targetSlot.available || targetSlot.availableSpecialistIds.length === 0) {
+          // Compute up to 3 nearest available start times sorted by proximity to requested time
+          const suggestedSlots = slots
+            .filter((s) => s.available)
+            .sort(
+              (a, b) =>
+                Math.abs(timeToMinutes(a.startTime) - startMinutes) -
+                Math.abs(timeToMinutes(b.startTime) - startMinutes)
+            )
+            .map((s) => s.startTime)
+            .slice(0, 3);
+
+          throw new BookingServiceError(
+            409,
+            "ERR_SLOT_TAKEN",
+            "The requested time slot is no longer available.",
+            suggestedSlots
+          );
+        }
+
+        // Resolve "ANY" using daily load-balancing (lowest active booking count)
+        const assignedSpecialistId =
+          payload.specialistId === "ANY"
+            ? selectBestSpecialist(payload.date, targetSlot.availableSpecialistIds)
+            : payload.specialistId;
+
+        // Generate a collision-free APX-XXX reference code
+        let referenceCode = generateReferenceCode();
+        const existingRefCheck = db.prepare(
+          "SELECT reference_code FROM appointments WHERE reference_code = ?"
+        );
+        while (existingRefCheck.get(referenceCode)) {
+          referenceCode = generateReferenceCode();
+        }
+
+        const appointment: Appointment = {
+          id: uuidv4(),
+          referenceCode,
+          serviceId: payload.serviceId,
+          specialistId: assignedSpecialistId,
+          date: payload.date,
+          startTime: payload.startTime,
+          endTime: minutesToTime(endMinutes),
+          customerName: payload.customerName.trim(),
+          customerPhone: payload.customerPhone.trim(),
+          notes: payload.notes?.trim() || undefined,
+          status: "Confirmed",
+          source: payload.source,
+          createdAt: new Date().toISOString()
         };
-      }
 
-      // 4. Resolve specialist if ANY
-      const assignedSpecialistId = payload.specialistId === "ANY"
-        ? selectBestSpecialist(payload.date, targetSlot.availableSpecialistIds)
-        : payload.specialistId;
+        // Persist the new appointment row
+        db.prepare(
+          `
+          INSERT INTO appointments (
+            id, reference_code, service_id, specialist_id, date, start_time, end_time,
+            customer_name, customer_phone, notes, status, source, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `
+        ).run(
+          appointment.id,
+          appointment.referenceCode,
+          appointment.serviceId,
+          appointment.specialistId,
+          appointment.date,
+          appointment.startTime,
+          appointment.endTime,
+          appointment.customerName,
+          appointment.customerPhone,
+          appointment.notes ?? null,
+          appointment.status,
+          appointment.source,
+          appointment.createdAt
+        );
 
-      // 5. Generate unique reference code
-      let referenceCode = generateReferenceCode();
-      const existingRefCheck = db.prepare("SELECT reference_code FROM appointments WHERE reference_code = ?");
-      while (existingRefCheck.get(referenceCode)) {
-        referenceCode = generateReferenceCode();
-      }
+        return appointment;
+      });
 
-      const appointment: Appointment = {
-        id: uuidv4(),
-        referenceCode,
-        serviceId: payload.serviceId,
-        specialistId: assignedSpecialistId,
-        date: payload.date,
-        startTime: payload.startTime,
-        endTime: minutesToTime(endMinutes),
-        customerName: payload.customerName.trim(),
-        customerPhone: payload.customerPhone.trim(),
-        notes: payload.notes?.trim() || undefined,
-        status: "Confirmed",
-        source: payload.source,
-        createdAt: new Date().toISOString()
-      };
+      // Commit with BEGIN IMMEDIATE write lock to guarantee DB-level atomicity
+      const createdAppointment = executeAtomicInsert.immediate();
 
-      // 6. Insert transaction
-      const insert = db.prepare(`
-        INSERT INTO appointments (
-          id, reference_code, service_id, specialist_id, date, start_time, end_time,
-          customer_name, customer_phone, notes, status, source, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
+      // 6. Broadcast real-time SSE event to all connected Web Portal clients
+      eventBus.broadcast("BOOKING_CREATED", createdAppointment);
 
-      insert.run(
-        appointment.id,
-        appointment.referenceCode,
-        appointment.serviceId,
-        appointment.specialistId,
-        appointment.date,
-        appointment.startTime,
-        appointment.endTime,
-        appointment.customerName,
-        appointment.customerPhone,
-        appointment.notes || null,
-        appointment.status,
-        appointment.source,
-        appointment.createdAt
-      );
-
-      // 7. Broadcast SSE event
-      eventBus.broadcast("BOOKING_CREATED", appointment);
-
-      return appointment;
+      return createdAppointment;
     });
   }
 
+  /**
+   * Atomically updates an appointment's lifecycle status and broadcasts `BOOKING_UPDATED`.
+   *
+   * Admin Dashboard requests may transition freely across all statuses.
+   * Requests originating from OpenClaw (`isBotRequest = true`) are restricted strictly
+   * to `Cancelled` and must match the stored `customerPhone`.
+   *
+   * @param {string} referenceCode - Public booking reference code (case-insensitive, e.g., "APX-204").
+   * @param {BookingStatus} newStatus - Target status ('Confirmed' | 'Completed' | 'No-Show' | 'Cancelled').
+   * @param {string} [customerPhone] - 11-digit PH mobile number required when `isBotRequest` is true.
+   * @param {boolean} [isBotRequest=false] - Whether this mutation was triggered via OpenClaw / self-service.
+   * @returns {Promise<Appointment>} Updated Appointment record.
+   * @throws {BookingServiceError} 404 if booking not found, or 403 if bot verification fails.
+   */
   static async updateStatus(
     referenceCode: string,
     newStatus: BookingStatus,
@@ -134,42 +345,57 @@ export class BookingService {
   ): Promise<Appointment> {
     return await bookingMutex.runExclusive(async () => {
       const db = getDatabase();
-      const row = db.prepare("SELECT * FROM appointments WHERE reference_code = ?").get(referenceCode) as any;
+      const normalizedRef = referenceCode.trim().toUpperCase();
 
-      if (!row) {
-        throw { statusCode: 404, message: `Appointment ${referenceCode} not found.` };
-      }
+      const executeAtomicUpdate = db.transaction((): Appointment => {
+        const row = db
+          .prepare("SELECT * FROM appointments WHERE reference_code = ?")
+          .get(normalizedRef) as DBAppointmentRecord | undefined;
 
-      if (isBotRequest) {
-        if (newStatus !== "Cancelled") {
-          throw { statusCode: 403, message: "Bot assistant may only perform cancellation transitions." };
+        if (!row) {
+          throw new BookingServiceError(
+            404,
+            "NOT_FOUND",
+            `Appointment ${normalizedRef} not found.`
+          );
         }
-        if (!customerPhone || row.customer_phone !== customerPhone.trim()) {
-          throw { statusCode: 403, message: "Customer phone verification failed." };
+
+        // Enforce strict bot / self-service cancellation authorization rules (SRS 4.5)
+        if (isBotRequest) {
+          if (newStatus !== "Cancelled") {
+            throw new BookingServiceError(
+              403,
+              "FORBIDDEN",
+              "Bot assistant may only perform cancellation transitions."
+            );
+          }
+          const sanitizedPhone = customerPhone ? customerPhone.replace(/[\s-]/g, "").trim() : "";
+          if (!sanitizedPhone || row.customer_phone !== sanitizedPhone) {
+            throw new BookingServiceError(
+              403,
+              "FORBIDDEN",
+              "Customer phone verification failed."
+            );
+          }
         }
-      }
 
-      db.prepare("UPDATE appointments SET status = ? WHERE reference_code = ?").run(newStatus, referenceCode);
+        db.prepare("UPDATE appointments SET status = ? WHERE reference_code = ?").run(
+          newStatus,
+          normalizedRef
+        );
 
-      const updatedRow = db.prepare("SELECT * FROM appointments WHERE reference_code = ?").get(referenceCode) as any;
-      const updated: Appointment = {
-        id: updatedRow.id,
-        referenceCode: updatedRow.reference_code,
-        serviceId: updatedRow.service_id,
-        specialistId: updatedRow.specialist_id,
-        date: updatedRow.date,
-        startTime: updatedRow.start_time,
-        endTime: updatedRow.end_time,
-        customerName: updatedRow.customer_name,
-        customerPhone: updatedRow.customer_phone,
-        notes: updatedRow.notes || undefined,
-        status: updatedRow.status as BookingStatus,
-        source: updatedRow.source,
-        createdAt: updatedRow.created_at
-      };
+        const updatedRow = db
+          .prepare("SELECT * FROM appointments WHERE reference_code = ?")
+          .get(normalizedRef) as DBAppointmentRecord;
 
+        return mapAppointmentRow(updatedRow);
+      });
+
+      const updated = executeAtomicUpdate.immediate();
+
+      // Emit SSE update so Customer slot grids and Admin KPIs refresh within < 1.5s
       eventBus.broadcast("BOOKING_UPDATED", {
-        referenceCode,
+        referenceCode: normalizedRef,
         status: newStatus
       });
 
