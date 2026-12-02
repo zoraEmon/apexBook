@@ -8,7 +8,8 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "seed": "tsx src/db/seeder.ts"
+    "seed": "tsx src/db/seeder.ts",
+    "test": "tsx --test src/tests/verification.test.ts"
   },
   "dependencies": {
     "@apexbook/shared": "*",
