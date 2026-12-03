@@ -1,76 +1,218 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "ApexBook OpenClaw Skill Manifest (Tier 1 SME Scheduling Portal). Defines the 4 deterministic REST-backed tools, strict input JSON Schemas, HTTP route bindings, Philippine locale defaults (Asia/Manila, PHP ₱), and anti-hallucination guardrails.",
+  "schemaVersion": "1.0.0",
   "name": "apexbook_booking_assistant",
+  "displayName": "ApexBook AI Booking Assistant",
   "version": "1.0.0",
-  "description": "OpenClaw conversational booking assistant for ApexBook SME scheduling portal",
+  "description": "OpenClaw conversational booking assistant for the ApexBook SME scheduling portal. Grounded directly in the live SQLite schedule via atomic REST tool calls to prevent double-bookings across Web Portal and Chat.",
+  "systemPromptPath": "./prompts/system.md",
+  "adapterPath": "./adapter.ts",
+  "runtime": {
+    "apiBaseUrlEnv": "APEXBOOK_API_BASE_URL",
+    "defaultApiBaseUrl": "http://localhost:3001",
+    "sourceChannel": "OPENCLAW_BOT",
+    "realtimeEventsEndpoint": "/api/events"
+  },
+  "locale": {
+    "timezone": "Asia/Manila",
+    "utcOffset": "+08:00",
+    "currencyCode": "PHP",
+    "currencySymbol": "₱",
+    "paymentPolicy": "Pay on-site upon arrival only. No online payment links, GCash/Maya checkouts, or card processing.",
+    "phoneFormat": "09XXXXXXXXX",
+    "phoneRegex": "^09\\d{9}$",
+    "referenceCodeFormat": "APX-XXX",
+    "referenceCodeRegex": "^APX-[A-Z0-9]{3}$"
+  },
+  "operatingHours": {
+    "open": "09:00",
+    "close": "18:00",
+    "slotIntervalMinutes": 30,
+    "closingBoundaryRule": "startMinutes + durationMinutes <= 1080 (18:00 Asia/Manila)"
+  },
+  "guardrails": {
+    "requireCatalogGrounding": true,
+    "allowUnverifiedConfirmations": false,
+    "requireHttp201ForReferenceCode": true,
+    "requirePhoneVerificationForLookupOrCancel": true,
+    "allowedBotStatusTransitions": ["Cancelled"],
+    "outOfScopeTopics": [
+      "medical_or_technical_diagnosis",
+      "custom_discounts_or_promos",
+      "online_payment_links",
+      "refunds_or_billing_disputes"
+    ]
+  },
   "tools": [
     {
       "name": "apexbook_get_catalog",
-      "description": "Retrieve the full list of available SME services, durations in minutes, rates in Philippine Pesos (₱), and qualified specialists.",
+      "description": "Retrieve the live list of available SME services (id, name, category, durationMinutes, on-site pricePhp in ₱, description) and qualified specialists (id, name, role, avatarInitials, eligible serviceIds). Always invoke before quoting prices, durations, or staff.",
+      "http": {
+        "method": "GET",
+        "path": "/api/catalog"
+      },
       "parameters": {
         "type": "object",
         "properties": {},
-        "required": []
+        "required": [],
+        "additionalProperties": false
+      },
+      "responses": {
+        "200": "Returns { services: ServiceItem[], specialists: Specialist[] } from the live SQLite catalog."
       }
     },
     {
       "name": "apexbook_check_availability",
-      "description": "Check real-time open 30-minute booking slots for a requested date, service, and optional specialist.",
+      "description": "Check real-time open 30-minute booking slots for a requested Asia/Manila calendar date (YYYY-MM-DD), serviceId, and optional specialistId ('ANY' for load-balanced staff selection). Resolve relative dates like 'today' or 'tomorrow' in Asia/Manila before calling.",
+      "http": {
+        "method": "GET",
+        "path": "/api/availability",
+        "queryParams": ["date", "serviceId", "specialistId"]
+      },
       "parameters": {
         "type": "object",
         "properties": {
           "date": {
             "type": "string",
-            "description": "Date in YYYY-MM-DD format (Asia/Manila time)."
+            "format": "date",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "description": "Target calendar date in YYYY-MM-DD format anchored to Asia/Manila (UTC+8). Must be today or a future date."
           },
           "serviceId": {
             "type": "string",
-            "description": "The service ID (e.g. 'srv-01')."
+            "minLength": 1,
+            "description": "Exact ServiceItem.id returned by apexbook_get_catalog (e.g., 'srv-01', 'srv-02', 'srv-03', 'srv-04')."
           },
           "specialistId": {
             "type": "string",
-            "description": "Optional specialist ID or 'ANY' to load-balance across available staff."
+            "minLength": 1,
+            "default": "ANY",
+            "description": "Qualified Specialist.id from apexbook_get_catalog (must include serviceId in serviceIds) or 'ANY' to load-balance across available staff."
           }
         },
-        "required": ["date", "serviceId"]
+        "required": ["date", "serviceId"],
+        "additionalProperties": false
+      },
+      "responses": {
+        "200": "Returns { date, serviceId, durationMinutes, slots: TimeSlot[] } showing available and unavailable 30-minute intervals.",
+        "400": "INVALID_DATE or MISSING_SERVICE_ID when parameters are malformed.",
+        "404": "SERVICE_NOT_FOUND when serviceId does not exist in catalog.",
+        "422": "ERR_SPECIALIST_INELIGIBLE when specialistId is not qualified to perform serviceId."
       }
     },
     {
       "name": "apexbook_create_booking",
-      "description": "Atomically book an appointment on the shared schedule and return an APX-XXX reference code.",
+      "description": "Atomically lock a slot and create a confirmed appointment on the shared ApexBook schedule (stamped with source='OPENCLAW_BOT'). Returns HTTP 201 with the persisted Appointment including its unique APX-XXX referenceCode. NEVER verbally confirm a booking or cite an APX-XXX code unless this tool returns HTTP 201.",
+      "http": {
+        "method": "POST",
+        "path": "/api/appointments",
+        "injectedFields": {
+          "source": "OPENCLAW_BOT"
+        }
+      },
       "parameters": {
         "type": "object",
         "properties": {
-          "serviceId": { "type": "string" },
-          "specialistId": { "type": "string" },
-          "date": { "type": "string", "description": "YYYY-MM-DD" },
-          "startTime": { "type": "string", "description": "HH:mm in 24-hour format (e.g. '09:30')" },
-          "customerName": { "type": "string" },
-          "customerPhone": { "type": "string", "description": "11-digit Philippine mobile starting with 09 (e.g. '09171234567')" },
-          "notes": { "type": "string" }
+          "serviceId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Exact ServiceItem.id from apexbook_get_catalog (e.g., 'srv-02')."
+          },
+          "specialistId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Qualified Specialist.id from apexbook_get_catalog or 'ANY' for automatic load-balanced specialist assignment."
+          },
+          "date": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "description": "Appointment date in YYYY-MM-DD format (Asia/Manila). Must not be in the past."
+          },
+          "startTime": {
+            "type": "string",
+            "pattern": "^(09|1[0-7]):(00|30)$",
+            "description": "24-hour start time in HH:mm format aligned to 30-minute increments (09:00 to 17:30) where startTime + durationMinutes <= 18:00."
+          },
+          "customerName": {
+            "type": "string",
+            "minLength": 2,
+            "description": "Customer full name (minimum 2 characters)."
+          },
+          "customerPhone": {
+            "type": "string",
+            "pattern": "^09\\d{9}$",
+            "description": "Validated 11-digit Philippine mobile number starting with 09 (e.g., '09171234567'). Strip spaces/hyphens before submission."
+          },
+          "notes": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Optional customer remarks or preferences (maximum 200 characters)."
+          }
         },
-        "required": ["serviceId", "specialistId", "date", "startTime", "customerName", "customerPhone"]
+        "required": [
+          "serviceId",
+          "specialistId",
+          "date",
+          "startTime",
+          "customerName",
+          "customerPhone"
+        ],
+        "additionalProperties": false
+      },
+      "responses": {
+        "201": "Returns persisted Appointment with unique referenceCode (APX-XXX) and emits BOOKING_CREATED SSE event.",
+        "400": "ERR_EXCEEDS_OPERATING_HOURS or ERR_INVALID_SLOT_INTERVAL when time violates 09:00-18:00 / 30-min rules.",
+        "404": "SERVICE_NOT_FOUND when serviceId is invalid.",
+        "409": "ERR_SLOT_TAKEN with up to 3 nearest alternative start times in suggestedSlots for immediate conflict recovery.",
+        "422": "VALIDATION_FAILED, ERR_PAST_DATE, or ERR_SPECIALIST_INELIGIBLE."
       }
     },
     {
       "name": "apexbook_lookup_or_cancel",
-      "description": "Lookup an existing booking's status or cancel it to free up the time slot using the reference code and customer mobile number.",
+      "description": "Look up an existing appointment's live status or cancel a Confirmed appointment to immediately release its time slot across Web and Chat. Requires both the 6-character APX-XXX reference code and the customer's 11-digit Philippine mobile number for ownership verification.",
+      "http": {
+        "lookup": {
+          "method": "GET",
+          "path": "/api/appointments/:referenceCode",
+          "queryParams": ["phone"]
+        },
+        "cancel": {
+          "method": "PATCH",
+          "path": "/api/appointments/:referenceCode/status",
+          "injectedFields": {
+            "status": "Cancelled",
+            "isBotRequest": true
+          }
+        }
+      },
       "parameters": {
         "type": "object",
         "properties": {
           "action": {
             "type": "string",
-            "enum": ["lookup", "cancel"]
+            "enum": ["lookup", "cancel"],
+            "description": "'lookup' retrieves live appointment status and details; 'cancel' transitions status to 'Cancelled' and immediately frees the time slot."
           },
           "referenceCode": {
             "type": "string",
-            "description": "Unique 6-character code (e.g. 'APX-49B')"
+            "pattern": "^[Aa][Pp][Xx]-[A-Za-z0-9]{3}$",
+            "description": "Unique 6-character booking reference code (e.g., 'APX-204'). Normalized to uppercase by the API."
           },
           "customerPhone": {
             "type": "string",
-            "description": "11-digit Philippine mobile number for identity verification"
+            "pattern": "^09\\d{9}$",
+            "description": "11-digit Philippine mobile number (09XXXXXXXXX) matching the booking owner for identity verification."
           }
         },
-        "required": ["action", "referenceCode", "customerPhone"]
+        "required": ["action", "referenceCode", "customerPhone"],
+        "additionalProperties": false
+      },
+      "responses": {
+        "200": "Returns the Appointment record (and emits BOOKING_UPDATED SSE event when action='cancel').",
+        "403": "FORBIDDEN when customerPhone does not match the booking owner.",
+        "404": "NOT_FOUND when referenceCode does not exist."
       }
     }
   ]
