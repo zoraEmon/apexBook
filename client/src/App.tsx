@@ -116,10 +116,13 @@ export default function App(): JSX.Element {
     setIsResetting(true);
     try {
       await resetDemoData();
-      // SSE DEMO_RESET handler refreshes state; also force-refresh defensively
-      await loadInitialData();
-      setSyncVersion((v) => v + 1);
-      setDemoResetVersion((v) => v + 1);
+      // When SSE is connected, the DEMO_RESET event handler refreshes state automatically;
+      // only trigger a manual fallback reload if the SSE stream is currently reconnecting.
+      if (sseStatus !== "connected") {
+        await loadInitialData();
+        setSyncVersion((v) => v + 1);
+        setDemoResetVersion((v) => v + 1);
+      }
     } catch {
       showToast("Demo reset failed. Please verify the API server is reachable.");
     } finally {
@@ -190,7 +193,10 @@ export default function App(): JSX.Element {
               />
             )}
 
-            {activeView === "chat" && <ChatSimulator demoResetVersion={demoResetVersion} />}
+            {/* Keep ChatSimulator mounted across tab switches so live demo transcripts persist */}
+            <div className={activeView === "chat" ? "block" : "hidden"}>
+              <ChatSimulator demoResetVersion={demoResetVersion} />
+            </div>
           </>
         )}
       </main>

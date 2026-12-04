@@ -151,6 +151,21 @@ export function ChatSimulator({ demoResetVersion }: ChatSimulatorProps): JSX.Ele
         })
       };
       setMessages((prev) => [...prev, botMsg]);
+    } catch (err: unknown) {
+      // Surface unexpected network or API failures as a friendly assistant reply instead of dropping the turn
+      const fallbackMessage =
+        err instanceof Error ? err.message : "Unable to reach the ApexBook Core API right now.";
+      const errorBotMsg: ChatMessage = {
+        id: `bot-err-${Date.now()}`,
+        role: "assistant",
+        text: `Sorry, I ran into a connection issue while contacting the ApexBook schedule (${fallbackMessage}). Please try again in a moment.`,
+        quickReplies: ["What services & rates do you offer?", "Book an appointment"],
+        timestamp: new Date().toLocaleTimeString("en-PH", {
+          hour: "2-digit",
+          minute: "2-digit"
+        })
+      };
+      setMessages((prev) => [...prev, errorBotMsg]);
     } finally {
       setIsThinking(false);
     }

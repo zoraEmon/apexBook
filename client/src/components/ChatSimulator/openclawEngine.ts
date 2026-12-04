@@ -169,7 +169,12 @@ function matchService(text: string, services: ServiceItem[]): ServiceItem | unde
   if (lower.includes("express") || lower.includes("priority")) {
     return services.find((s) => s.id === "srv-03");
   }
-  if (lower.includes("comprehensive") || lower.includes("assessment") || lower.includes("90")) {
+  // Match explicit "90 min(s)" duration hints with word boundaries so phone numbers containing "90" (e.g., 0905... or ...9900) never switch services
+  if (
+    lower.includes("comprehensive") ||
+    lower.includes("assessment") ||
+    /\b90\s*(min|mins|minute|minutes)\b/.test(lower)
+  ) {
     return services.find((s) => s.id === "srv-04");
   }
   if (lower.includes("standard") || lower.includes("consult")) {
@@ -263,9 +268,11 @@ export async function processOpenClawMessage(
     summary: `Loaded ${catalog.services.length} services & ${catalog.specialists.length} specialists`
   };
 
-  // Detect reference code (APX-XXX) and phone number candidates in the user's message
+  // Detect reference code (APX-XXX) and phone number candidates in the user's message.
+  // Strip ISO YYYY-MM-DD dates first so dates like "2026-12-05" are never misread as phone numbers.
   const refMatch = /\b(APX-[A-Z0-9]{3})\b/i.exec(input);
-  const phoneTokenMatch = /\b(\d[\d\s-]{4,14}\d)\b/.exec(input);
+  const inputWithoutIsoDates = input.replace(/\b\d{4}-\d{2}-\d{2}\b/g, "");
+  const phoneTokenMatch = /\b(\d[\d\s-]{4,14}\d)\b/.exec(inputWithoutIsoDates);
   const sanitizedPhoneCandidate = phoneTokenMatch ? sanitizePhone(phoneTokenMatch[1]) : undefined;
 
   // 2. Lookup or Cancellation Intent (`apexbook_lookup_or_cancel`)
@@ -550,14 +557,49 @@ export async function processOpenClawMessage(
       next.date = targetDate;
 
       const availStart = Date.now();
-      const avail = await fetchAvailability(targetDate, service.id, next.specialistId ?? "ANY");
-      traces.push({
-        toolName: "apexbook_check_availability",
-        statusCode: 200,
-        ok: true,
-        durationMs: Date.now() - availStart,
-        summary: `Checked open slots for ${service.name} on ${targetDate}`
-      });
+      let avail;
+      try {
+        avail = await fetchAvailability(targetDate, service.id, next.specialistId ?? "ANY");
+        traces.push({
+          toolName: "apexbook_check_availability",
+          statusCode: 200,
+          ok: true,
+          durationMs: Date.now() - availStart,
+          summary: `Checked open slots for ${service.name} on ${targetDate}`
+        });
+      } catch (err: unknown) {
+        // Handle specialist ineligibility (422) or invalid date cleanly without crashing the chat turn
+        const apiErr = err instanceof ApiError ? err : null;
+        traces.push({
+          toolName: "apexbook_check_availability",
+          statusCode: apiErr?.statusCode ?? 500,
+          ok: false,
+          durationMs: Date.now() - availStart,
+          summary: apiErr?.message ?? "Availability lookup failed"
+        });
+
+        const qualifiedNames = catalog.specialists
+          .filter((sp) => sp.serviceIds.includes(service.id))
+          .map((sp) => sp.name);
+
+        return {
+          text:
+            `I couldn't check availability: ${apiErr?.message ?? "Please pick another specialist or date."}` +
+            (qualifiedNames.length > 0
+              ? `\n\nQualified specialists for **${service.name}**: ${qualifiedNames.join(", ")}. Would you like to check with **Any Available** instead?`
+              : ""),
+          traces,
+          quickReplies: [
+            `Book ${service.name} with Any Available on ${targetDate}`,
+            "What services & rates do you offer?"
+          ],
+          nextState: {
+            ...next,
+            specialistId: "ANY",
+            startTime: undefined
+          }
+        };
+      }
 
       const openSlots = avail.slots.filter((s) => s.available).slice(0, 5);
       if (openSlots.length === 0) {

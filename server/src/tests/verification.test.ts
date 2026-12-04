@@ -482,4 +482,86 @@ describe("ApexBook Verification Matrix (TC-01 through TC-05)", () => {
     const uniqueCodes = new Set(apptsRes.body.map((a) => a.referenceCode));
     assert.equal(uniqueCodes.size, 7);
   });
+
+  it("TC-06: Prevents double-booking when reactivating a Cancelled or No-Show appointment on an occupied slot", async () => {
+    await apiRequest<DemoResetResponse>("/api/demo/reset", { method: "POST" });
+    const tomorrow = getManilaDateString(1);
+
+    // 1. Create initial booking on stf-01 at 14:00
+    const firstBooking = await apiRequest<Appointment>("/api/appointments", {
+      method: "POST",
+      body: JSON.stringify({
+        serviceId: "srv-01",
+        specialistId: "stf-01",
+        date: tomorrow,
+        startTime: "14:00",
+        customerName: "Original Customer",
+        customerPhone: "09171112222",
+        source: "WEB_PORTAL"
+      })
+    });
+    assert.equal(firstBooking.status, 201);
+    const originalRef = firstBooking.body.referenceCode;
+
+    // 2. Cancel the original booking and verify restoring while slot is still free succeeds (200)
+    const cancelFirst = await apiRequest<Appointment>(
+      `/api/appointments/${originalRef}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ status: "Cancelled" })
+      }
+    );
+    assert.equal(cancelFirst.status, 200);
+
+    const restoreFree = await apiRequest<Appointment>(
+      `/api/appointments/${originalRef}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ status: "Confirmed" })
+      }
+    );
+    assert.equal(restoreFree.status, 200);
+    assert.equal(restoreFree.body.status, "Confirmed");
+
+    // 3. Cancel again and let another customer claim the released 14:00 slot
+    await apiRequest<Appointment>(`/api/appointments/${originalRef}/status`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "Cancelled" })
+    });
+
+    const replacementBooking = await apiRequest<Appointment>("/api/appointments", {
+      method: "POST",
+      body: JSON.stringify({
+        serviceId: "srv-01",
+        specialistId: "stf-01",
+        date: tomorrow,
+        startTime: "14:00",
+        customerName: "Replacement Customer",
+        customerPhone: "09182223333",
+        source: "OPENCLAW_BOT"
+      })
+    });
+    assert.equal(replacementBooking.status, 201);
+
+    // 4. Attempting to restore or complete the cancelled booking must fail with 409 ERR_SLOT_TAKEN
+    const restoreCollision = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${originalRef}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ status: "Confirmed" })
+      }
+    );
+    assert.equal(restoreCollision.status, 409);
+    assert.equal(restoreCollision.body.error, "ERR_SLOT_TAKEN");
+
+    const completeCollision = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${originalRef}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ status: "Completed" })
+      }
+    );
+    assert.equal(completeCollision.status, 409);
+    assert.equal(completeCollision.body.error, "ERR_SLOT_TAKEN");
+  });
 });

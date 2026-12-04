@@ -45,6 +45,33 @@ export class ApiError extends Error {
 }
 
 /**
+ * Safely parses an HTTP Response body as JSON, falling back to a structured ApiErrorResponse
+ * when an upstream proxy or server returns empty or non-JSON text (e.g., 502 HTML).
+ *
+ * @template T Expected JSON response type.
+ * @param {Response} res - Fetch API Response instance.
+ * @returns {Promise<T | ApiErrorResponse>} Parsed JSON payload or structured fallback error.
+ */
+async function parseJsonSafely<T>(res: Response): Promise<T | ApiErrorResponse> {
+  const rawText = await res.text();
+  if (!rawText) {
+    return {
+      error: "INTERNAL_ERROR",
+      message: `Empty response body (HTTP ${res.status}).`
+    };
+  }
+
+  try {
+    return JSON.parse(rawText) as T | ApiErrorResponse;
+  } catch {
+    return {
+      error: "INTERNAL_ERROR",
+      message: `Unexpected non-JSON response from server (HTTP ${res.status}).`
+    };
+  }
+}
+
+/**
  * Internal helper executing a JSON fetch call and throwing a structured ApiError on failure.
  *
  * @template T Expected JSON response type.
@@ -62,7 +89,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
   });
 
-  const body = (await res.json()) as T | ApiErrorResponse;
+  const body = await parseJsonSafely<T>(res);
   if (!res.ok) {
     throw new ApiError(res.status, body as ApiErrorResponse);
   }

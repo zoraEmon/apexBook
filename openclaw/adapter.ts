@@ -368,6 +368,21 @@ export function validateSkillManifest(candidate: unknown): ValidationResult {
 }
 
 /**
+ * Returns any property names present on `args` that are not in the tool's `allowedKeys` whitelist,
+ * enforcing `additionalProperties: false` consistently with `openclaw/skill.json`.
+ *
+ * @param {Record<string, unknown>} args - Raw tool argument object.
+ * @param {readonly string[]} allowedKeys - Whitelisted property names for the tool.
+ * @returns {string[]} List of unexpected property keys.
+ */
+function findUnexpectedKeys(
+  args: Record<string, unknown>,
+  allowedKeys: readonly string[]
+): string[] {
+  return Object.keys(args).filter((key) => !allowedKeys.includes(key));
+}
+
+/**
  * Validates raw arguments passed to an OpenClaw tool before dispatching an HTTP call.
  * Prevents malformed LLM arguments from causing unhandled runtime exceptions and enforces
  * SRS 5.2 Philippine mobile format verification before booking or cancellation calls.
@@ -397,6 +412,10 @@ export function validateToolArgs(
     }
 
     case "apexbook_check_availability": {
+      const extraKeys = findUnexpectedKeys(args, ["date", "serviceId", "specialistId"]);
+      if (extraKeys.length > 0) {
+        errors.push(`Unexpected argument(s) for apexbook_check_availability: ${extraKeys.join(", ")}.`);
+      }
       if (typeof args.date !== "string" || !ISO_DATE_REGEX.test(args.date.trim())) {
         errors.push("date must be a valid YYYY-MM-DD string (Asia/Manila).");
       }
@@ -413,6 +432,18 @@ export function validateToolArgs(
     }
 
     case "apexbook_create_booking": {
+      const extraKeys = findUnexpectedKeys(args, [
+        "serviceId",
+        "specialistId",
+        "date",
+        "startTime",
+        "customerName",
+        "customerPhone",
+        "notes"
+      ]);
+      if (extraKeys.length > 0) {
+        errors.push(`Unexpected argument(s) for apexbook_create_booking: ${extraKeys.join(", ")}.`);
+      }
       if (typeof args.serviceId !== "string" || args.serviceId.trim().length === 0) {
         errors.push("serviceId is required.");
       }
@@ -450,6 +481,10 @@ export function validateToolArgs(
     }
 
     case "apexbook_lookup_or_cancel": {
+      const extraKeys = findUnexpectedKeys(args, ["action", "referenceCode", "customerPhone"]);
+      if (extraKeys.length > 0) {
+        errors.push(`Unexpected argument(s) for apexbook_lookup_or_cancel: ${extraKeys.join(", ")}.`);
+      }
       if (args.action !== "lookup" && args.action !== "cancel") {
         errors.push('action must be either "lookup" or "cancel".');
       }

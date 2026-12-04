@@ -17,6 +17,7 @@ import { getDatabase } from "../db/database.js";
 import { eventBus } from "./eventBus.js";
 import {
   getAvailableSlots,
+  intervalsOverlap,
   isPastManilaDate,
   isSpecialistEligibleForService,
   minutesToTime,
@@ -375,6 +376,50 @@ export class BookingService {
               403,
               "FORBIDDEN",
               "Customer phone verification failed."
+            );
+          }
+        }
+
+        // Prevent double-booking when reactivating an inactive appointment (Cancelled/No-Show -> Confirmed/Completed)
+        const wasInactive = row.status === "Cancelled" || row.status === "No-Show";
+        const willBeActive = newStatus === "Confirmed" || newStatus === "Completed";
+        if (wasInactive && willBeActive) {
+          // Query all other active appointments for the same specialist and Manila date
+          const activeConflicts = db
+            .prepare(
+              `
+              SELECT id, start_time, end_time
+              FROM appointments
+              WHERE specialist_id = ?
+                AND date = ?
+                AND id != ?
+                AND status IN ('Confirmed', 'Completed')
+            `
+            )
+            .all(row.specialist_id, row.date, row.id) as Array<{
+            id: string;
+            start_time: string;
+            end_time: string;
+          }>;
+
+          const targetStart = timeToMinutes(row.start_time);
+          const targetEnd = timeToMinutes(row.end_time);
+
+          // Reject reactivation if any active booking overlaps [start_time, end_time)
+          const hasCollision = activeConflicts.some((other) =>
+            intervalsOverlap(
+              targetStart,
+              targetEnd,
+              timeToMinutes(other.start_time),
+              timeToMinutes(other.end_time)
+            )
+          );
+
+          if (hasCollision) {
+            throw new BookingServiceError(
+              409,
+              "ERR_SLOT_TAKEN",
+              `Cannot set ${normalizedRef} to ${newStatus}: the ${row.start_time}–${row.end_time} slot has already been booked by another appointment.`
             );
           }
         }

@@ -12,7 +12,7 @@ import express, { Express } from "express";
 import cors from "cors";
 import { fileURLToPath } from "node:url";
 import { CONFIG } from "./config.js";
-import { getDatabase } from "./db/database.js";
+import { closeDatabase, getDatabase } from "./db/database.js";
 import { seedDatabase } from "./db/seeder.js";
 import { catalogRouter } from "./routes/catalog.js";
 import { availabilityRouter } from "./routes/availability.js";
@@ -72,8 +72,35 @@ export function createApp(): Express {
 const currentFilePath = fileURLToPath(import.meta.url);
 if (process.argv[1] === currentFilePath) {
   const app = createApp();
-  app.listen(CONFIG.PORT, () => {
+  const httpServer = app.listen(CONFIG.PORT, () => {
     console.log(`ApexBook Core API running on http://localhost:${CONFIG.PORT}`);
     console.log(`Timezone: ${CONFIG.TIMEZONE}`);
   });
+
+  // Handle server startup errors gracefully (e.g., port already in use) instead of throwing an unhandled error event
+  httpServer.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EADDRINUSE") {
+      console.error(
+        `Error: Port ${CONFIG.PORT} is already in use. Stop the existing process (e.g., "fuser -k ${CONFIG.PORT}/tcp") or run with a different PORT (e.g., "PORT=3002 npm run dev:server").`
+      );
+    } else {
+      console.error("ApexBook Core API server error:", err.message);
+    }
+    closeDatabase();
+    process.exit(1);
+  });
+
+  /**
+   * Gracefully closes the HTTP listener and SQLite connection on termination signals
+   * so restarts (`tsx watch`, `Ctrl+C`, Docker stop) release the port cleanly.
+   */
+  const shutdown = (): void => {
+    httpServer.close(() => {
+      closeDatabase();
+      process.exit(0);
+    });
+  };
+
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
 }

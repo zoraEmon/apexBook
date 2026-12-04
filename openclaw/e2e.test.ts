@@ -510,6 +510,20 @@ describe("OpenClaw Skill Manifest, System Prompt & End-to-End Integration", () =
     );
     assert.equal(pastDateRes.statusCode, 422);
     assert.equal(pastDateRes.error?.error, "ERR_PAST_DATE");
+
+    // Pre-flight validation must enforce additionalProperties: false on all tools
+    const extraKeyRes = await executeOpenClawTool(
+      "apexbook_check_availability",
+      {
+        date: tomorrow,
+        serviceId: "srv-01",
+        hallucinatedFlag: true
+      },
+      baseUrl
+    );
+    assert.equal(extraKeyRes.ok, false);
+    assert.equal(extraKeyRes.statusCode, 422);
+    assert.equal(extraKeyRes.error?.error, "VALIDATION_FAILED");
   });
 
   it("E2E Conversational Engine: 3-turn grounded booking, invalid phone prompt, cancel, and scope refusal", async () => {
@@ -548,10 +562,21 @@ describe("OpenClaw Skill Manifest, System Prompt & End-to-End Integration", () =
       );
       assert.ok(turn1.text.includes("₱1,200"), "Turn 1 must quote grounded ₱1,200 catalog price");
 
-      // 3. Turn 2: Select an open slot (15:00)
-      const turn2 = await processOpenClawMessage("Book Full Service Package tomorrow at 15:00", state);
+      // 3. Turn 2: Click the bot's own ISO-date quick-reply chip ("Book Full Service Package on YYYY-MM-DD at HH:mm")
+      // Regression check: ISO date must NOT be misparsed as an invalid Philippine mobile number
+      assert.ok(turn1.quickReplies.length > 0, "Turn 1 must return clickable slot quick replies");
+      const isoQuickReply = turn1.quickReplies[0];
+      assert.match(isoQuickReply, /\d{4}-\d{2}-\d{2}/, "Quick reply should include an ISO date");
+      const turn2 = await processOpenClawMessage(isoQuickReply, state);
       state = turn2.nextState;
-      assert.ok(turn2.text.includes("09XXXXXXXXX") || turn2.text.includes("11-digit"));
+      assert.ok(
+        !turn2.text.includes("doesn't match the 11-digit Philippine format"),
+        "ISO date in booking quick reply must not trigger invalid-phone error"
+      );
+      assert.ok(
+        turn2.text.includes("Almost done!") && turn2.text.includes("11-digit"),
+        "Turn 2 must advance to requesting customer name and 11-digit mobile"
+      );
 
       // 4. Invalid phone guardrail: must prompt for 09XXXXXXXXX without calling create_booking
       const badPhoneTurn = await processOpenClawMessage("Maria Clara 08123456789", state);
@@ -593,6 +618,20 @@ describe("OpenClaw Skill Manifest, System Prompt & End-to-End Integration", () =
         "Cancel turn must execute apexbook_lookup_or_cancel"
       );
       assert.ok(cancelTurn.text.includes("Cancelled"));
+
+      // 8. Regression check: requesting an ineligible specialist during guided booking recovers gracefully (no uncaught throw)
+      const ineligibleTurn = await processOpenClawMessage(
+        "Book Comprehensive Assessment with Bianca Lim tomorrow",
+        { activeIntent: null }
+      );
+      const failedAvailTrace = ineligibleTurn.traces.find(
+        (t) => t.toolName === "apexbook_check_availability" && !t.ok
+      );
+      assert.equal(failedAvailTrace?.statusCode, 422, "Ineligible specialist must record a 422 trace");
+      assert.ok(
+        ineligibleTurn.text.includes("Qualified specialists"),
+        "Ineligible specialist reply must suggest qualified specialists"
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }

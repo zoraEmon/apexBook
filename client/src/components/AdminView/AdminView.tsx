@@ -17,7 +17,7 @@ import type {
   ServiceItem,
   Specialist
 } from "@apexbook/shared";
-import { updateAppointmentStatus } from "../../api/client";
+import { ApiError, updateAppointmentStatus } from "../../api/client";
 import { formatDateLabel, getManilaDateString } from "../../utils/format";
 import { KpiRibbon } from "./KpiRibbon";
 import { ScheduleGrid } from "./ScheduleGrid";
@@ -93,8 +93,13 @@ export function AdminView({
           ? `${referenceCode} cancelled — time slot released immediately.`
           : `${referenceCode} marked as ${status}.`
       );
-    } catch {
-      onNotify(`Failed to update ${referenceCode}. Please try again.`);
+    } catch (err: unknown) {
+      // Surface specific server conflict messages (e.g., 409 ERR_SLOT_TAKEN when restoring an occupied slot)
+      const errorMessage =
+        err instanceof ApiError
+          ? err.message
+          : `Failed to update ${referenceCode}. Please try again.`;
+      onNotify(errorMessage);
     } finally {
       setUpdatingRef(null);
     }
