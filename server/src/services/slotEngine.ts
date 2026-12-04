@@ -1,18 +1,83 @@
+/**
+ * @file slotEngine.ts
+ * @description Dynamic 30-minute time slot generator, interval overlap detector, specialist
+ * eligibility validator, and "Any Available" load-balancing engine for ApexBook.
+ *
+ * Architecture Role: Service Tier — deterministic scheduling math enforcing FR-01 and FR-03.
+ * Target Timezone: Asia/Manila (UTC+8)
+ * Operating Hours: 09:00 (540 mins) to 18:00 (1080 mins) in 30-minute increments.
+ */
+
 import { CONFIG } from "../config.js";
 import { getDatabase } from "../db/database.js";
+import { getManilaDateString } from "../db/seeder.js";
 import { Specialist, TimeSlot } from "@apexbook/shared";
 
+/**
+ * Raw SQLite row shape for records fetched from the `specialists` table.
+ */
+interface DBSpecialistRow {
+  /** Specialist slug ID (e.g., "stf-01"). */
+  id: string;
+  /** Specialist full name. */
+  name: string;
+  /** Specialist role title. */
+  role: string;
+  /** Two-letter monogram. */
+  avatar_initials: string;
+  /** JSON-serialized string array of eligible service IDs. */
+  service_ids: string;
+}
+
+/**
+ * Raw SQLite row shape for active appointments queried during overlap calculation.
+ */
+interface DBAppointmentRow {
+  /** Appointment UUIDv4. */
+  id: string;
+  /** Assigned specialist ID. */
+  specialist_id: string;
+  /** 24-hour start time (HH:mm). */
+  start_time: string;
+  /** 24-hour end time (HH:mm). */
+  end_time: string;
+  /** Lifecycle status ('Confirmed' | 'Completed'). */
+  status: string;
+}
+
+/**
+ * Converts a 24-hour "HH:mm" time string into total minutes from midnight.
+ *
+ * @param {string} timeStr - Time string in "HH:mm" format (e.g., "09:30").
+ * @returns {number} Minutes elapsed since 00:00 (e.g., 570).
+ */
 export function timeToMinutes(timeStr: string): number {
   const [hours, minutes] = timeStr.split(":").map(Number);
   return hours * 60 + minutes;
 }
 
+/**
+ * Converts total minutes from midnight into a zero-padded 24-hour "HH:mm" string.
+ *
+ * @param {number} minutes - Total minutes since midnight (e.g., 570).
+ * @returns {string} Zero-padded 24-hour time string (e.g., "09:30").
+ */
 export function minutesToTime(minutes: number): string {
   const h = Math.floor(minutes / 60);
   const m = minutes % 60;
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
 }
 
+/**
+ * Evaluates whether two half-open time intervals [startA, endA) and [startB, endB) overlap.
+ * Adjacent intervals (e.g., [09:00, 09:30) and [09:30, 10:00)) do NOT collide.
+ *
+ * @param {number} startA - Start minute of interval A.
+ * @param {number} endA - End minute of interval A.
+ * @param {number} startB - Start minute of interval B.
+ * @param {number} endB - End minute of interval B.
+ * @returns {boolean} True if intervals intersect by at least 1 minute.
+ */
 export function intervalsOverlap(
   startA: number,
   endA: number,
@@ -22,65 +87,116 @@ export function intervalsOverlap(
   return startA < endB && endA > startB;
 }
 
-interface DBAppointmentRow {
-  id: string;
-  specialist_id: string;
-  start_time: string;
-  end_time: string;
-  status: string;
+/**
+ * Checks whether a YYYY-MM-DD calendar date is strictly earlier than today in Asia/Manila (UTC+8).
+ *
+ * @param {string} dateStr - Calendar date in YYYY-MM-DD format.
+ * @returns {boolean} True if the date is in the past relative to Manila today.
+ */
+export function isPastManilaDate(dateStr: string): boolean {
+  const todayManila = getManilaDateString(0);
+  // Lexicographical comparison is exact for ISO YYYY-MM-DD strings
+  return dateStr < todayManila;
 }
 
-export function getAvailableSlots(
-  date: string,
-  serviceId: string,
-  durationMinutes: number,
-  requestedSpecialistId?: string
-): TimeSlot[] {
+/**
+ * Loads all specialists from SQLite and parses their JSON service eligibility arrays.
+ *
+ * @returns {Specialist[]} Strongly typed list of all staff specialists.
+ */
+export function getAllSpecialists(): Specialist[] {
   const db = getDatabase();
+  const rows = db
+    .prepare("SELECT id, name, role, avatar_initials, service_ids FROM specialists ORDER BY id ASC")
+    .all() as DBSpecialistRow[];
 
-  // 1. Fetch eligible specialists
-  const specialistRows = db.prepare("SELECT id, name, role, avatar_initials, service_ids FROM specialists").all() as any[];
-  const allSpecialists: Specialist[] = specialistRows.map((r) => ({
+  return rows.map((r) => ({
     id: r.id,
     name: r.name,
     role: r.role,
     avatarInitials: r.avatar_initials,
-    serviceIds: JSON.parse(r.service_ids)
+    serviceIds: JSON.parse(r.service_ids) as string[]
   }));
+}
 
+/**
+ * Verifies whether a specific specialist exists and is qualified to perform the given service (FR-03).
+ *
+ * @param {string} serviceId - Target ServiceItem.id.
+ * @param {string} specialistId - Target Specialist.id (not "ANY").
+ * @returns {boolean} True if the specialist exists and includes `serviceId` in `serviceIds`.
+ */
+export function isSpecialistEligibleForService(serviceId: string, specialistId: string): boolean {
+  const specialists = getAllSpecialists();
+  const match = specialists.find((s) => s.id === specialistId);
+  if (!match) {
+    return false;
+  }
+  return match.serviceIds.includes(serviceId);
+}
+
+/**
+ * Dynamically computes all 30-minute candidate slots for a given date, service, and specialist.
+ * Enforces the 18:00 closing boundary rule (S + D <= 1080) and checks collisions exclusively
+ * against active ('Confirmed' or 'Completed') appointments.
+ *
+ * @param {string} date - Target date in YYYY-MM-DD format (Asia/Manila).
+ * @param {string} serviceId - Target ServiceItem.id.
+ * @param {number} durationMinutes - Service duration in minutes (30, 60, or 90).
+ * @param {string} [requestedSpecialistId="ANY"] - Specific Specialist.id or "ANY".
+ * @returns {TimeSlot[]} Ordered list of TimeSlot objects with availability flags and free specialist IDs.
+ */
+export function getAvailableSlots(
+  date: string,
+  serviceId: string,
+  durationMinutes: number,
+  requestedSpecialistId: string = "ANY"
+): TimeSlot[] {
+  const db = getDatabase();
+
+  // 1. Filter catalog specialists down to those qualified for this service
+  const allSpecialists = getAllSpecialists();
   const eligibleSpecialists = allSpecialists.filter((s) => s.serviceIds.includes(serviceId));
-  if (requestedSpecialistId && requestedSpecialistId !== "ANY") {
+
+  // Narrow to the requested specialist when not using "ANY" load-balancing
+  if (requestedSpecialistId !== "ANY") {
     const isEligible = eligibleSpecialists.some((s) => s.id === requestedSpecialistId);
     if (!isEligible) {
       return [];
     }
   }
 
-  const targetSpecialists = (requestedSpecialistId && requestedSpecialistId !== "ANY")
-    ? eligibleSpecialists.filter((s) => s.id === requestedSpecialistId)
-    : eligibleSpecialists;
+  const targetSpecialists =
+    requestedSpecialistId !== "ANY"
+      ? eligibleSpecialists.filter((s) => s.id === requestedSpecialistId)
+      : eligibleSpecialists;
 
-  // 2. Fetch active appointments on that date
-  const activeAppts = db.prepare(`
-    SELECT id, specialist_id, start_time, end_time, status
-    FROM appointments
-    WHERE date = ? AND status IN ('Confirmed', 'Completed')
-  `).all(date) as DBAppointmentRow[];
+  // 2. Query only active appointments (Cancelled and No-Show immediately release their slots)
+  const activeAppts = db
+    .prepare(
+      `
+      SELECT id, specialist_id, start_time, end_time, status
+      FROM appointments
+      WHERE date = ? AND status IN ('Confirmed', 'Completed')
+    `
+    )
+    .all(date) as DBAppointmentRow[];
 
-  // 3. Generate 30-min candidate slots
+  // 3. Iterate 30-minute candidate intervals across operating hours (09:00 - 18:00)
   const slots: TimeSlot[] = [];
   const { START_MINUTES, END_MINUTES, SLOT_INTERVAL } = CONFIG.BUSINESS_HOURS;
 
   for (let sMin = START_MINUTES; sMin < END_MINUTES; sMin += SLOT_INTERVAL) {
     const eMin = sMin + durationMinutes;
 
-    // Closing boundary rule: S + D <= 1080 (18:00)
+    // Enforce closing boundary rule: S_new + D <= 1080 (18:00)
     if (eMin > END_MINUTES) {
       continue;
     }
 
     const availableSpecialistIds: string[] = [];
 
+    // Check each target specialist for any overlapping active appointment
     for (const specialist of targetSpecialists) {
       const specialistAppts = activeAppts.filter((a) => a.specialist_id === specialist.id);
       const hasConflict = specialistAppts.some((appt) => {
@@ -105,32 +221,46 @@ export function getAvailableSlots(
   return slots;
 }
 
-export function selectBestSpecialist(
-  date: string,
-  candidateSpecialistIds: string[]
-): string {
-  if (candidateSpecialistIds.length === 1) {
-    return candidateSpecialistIds[0];
+/**
+ * Selects the optimal specialist for an "ANY" booking request using daily load-balancing.
+ * Chooses the free eligible specialist with the lowest active appointment count on `date`,
+ * breaking ties deterministically by ascending specialist ID order.
+ *
+ * @param {string} date - Target date in YYYY-MM-DD format (Asia/Manila).
+ * @param {string[]} candidateSpecialistIds - Non-empty list of free eligible specialist IDs.
+ * @returns {string} Selected Specialist.id.
+ */
+export function selectBestSpecialist(date: string, candidateSpecialistIds: string[]): string {
+  // Sort deterministically by ID so ties always resolve predictably
+  const sortedCandidates = [...candidateSpecialistIds].sort();
+  if (sortedCandidates.length === 1) {
+    return sortedCandidates[0];
   }
 
   const db = getDatabase();
-  const counts = db.prepare(`
-    SELECT specialist_id, COUNT(*) as count
-    FROM appointments
-    WHERE date = ? AND status IN ('Confirmed', 'Completed')
-    GROUP BY specialist_id
-  `).all(date) as { specialist_id: string; count: number }[];
+  const counts = db
+    .prepare(
+      `
+      SELECT specialist_id, COUNT(*) as count
+      FROM appointments
+      WHERE date = ? AND status IN ('Confirmed', 'Completed')
+      GROUP BY specialist_id
+    `
+    )
+    .all(date) as Array<{ specialist_id: string; count: number }>;
 
+  // Build quick lookup map from specialist ID -> active booking count
   const countMap = new Map<string, number>();
-  for (const c of counts) {
-    countMap.set(c.specialist_id, c.count);
+  for (const row of counts) {
+    countMap.set(row.specialist_id, row.count);
   }
 
+  // Pick candidate with minimum active bookings on that date
   let minCount = Infinity;
-  let selected = candidateSpecialistIds[0];
+  let selected = sortedCandidates[0];
 
-  for (const id of candidateSpecialistIds) {
-    const count = countMap.get(id) || 0;
+  for (const id of sortedCandidates) {
+    const count = countMap.get(id) ?? 0;
     if (count < minCount) {
       minCount = count;
       selected = id;

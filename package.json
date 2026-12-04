@@ -15,7 +15,8 @@
     "build": "npm run build --workspaces --if-present",
     "start": "npm run start --workspace=server",
     "lint": "npm run lint --workspaces --if-present",
-    "test": "npm run test --workspaces --if-present"
+    "test": "npm run test --workspaces --if-present && npm run test:openclaw",
+    "test:openclaw": "tsx --test openclaw/e2e.test.ts"
   },
   "keywords": [
     "appointment",
