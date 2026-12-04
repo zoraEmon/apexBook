@@ -18,10 +18,27 @@ import {
   DBAppointmentRecord,
   mapAppointmentRow
 } from "../services/bookingService.js";
-import { Appointment, BookingStatus } from "@apexbook/shared";
+import {
+  Appointment,
+  BookingStatus,
+  normalizePhilippinePhone,
+  PH_PHONE_REGEX
+} from "@apexbook/shared";
 
 /** Express router mounted at `/api/appointments`. */
 export const appointmentsRouter = Router();
+
+/**
+ * Reusable Zod schema normalizing spaces/hyphens from a Philippine mobile number before
+ * validating the canonical 11-digit `09XXXXXXXXX` format (SRS §5.2).
+ */
+const normalizedPhPhoneSchema = z
+  .string()
+  .transform(normalizePhilippinePhone)
+  .refine(
+    (val) => PH_PHONE_REGEX.test(val),
+    "Phone must be a valid 11-digit Philippine mobile (09XXXXXXXXX)"
+  );
 
 /**
  * Zod validation schema for POST /api/appointments request bodies.
@@ -33,23 +50,18 @@ const createAppointmentSchema = z.object({
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
   startTime: z.string().regex(/^\d{2}:\d{2}$/, "StartTime must be HH:mm"),
   customerName: z.string().trim().min(2, "Customer name must be at least 2 characters"),
-  customerPhone: z
-    .string()
-    .transform((val) => val.replace(/[\s-]/g, "").trim())
-    .refine(
-      (val) => /^09\d{9}$/.test(val),
-      "Phone must be a valid 11-digit Philippine mobile (09XXXXXXXXX)"
-    ),
+  customerPhone: normalizedPhPhoneSchema,
   notes: z.string().max(200, "Notes cannot exceed 200 characters").optional(),
   source: z.enum(["WEB_PORTAL", "OPENCLAW_BOT"])
 });
 
 /**
  * Zod validation schema for PATCH /api/appointments/:referenceCode/status request bodies.
+ * Normalizes and validates `customerPhone` when supplied for bot/self-service verification.
  */
 const updateStatusSchema = z.object({
   status: z.enum(["Confirmed", "Completed", "No-Show", "Cancelled"]),
-  customerPhone: z.string().optional(),
+  customerPhone: normalizedPhPhoneSchema.optional(),
   isBotRequest: z.boolean().optional()
 });
 
@@ -112,8 +124,16 @@ appointmentsRouter.get("/:referenceCode", (req, res) => {
     const normalizedRef = req.params.referenceCode.trim().toUpperCase();
     const phoneParam =
       typeof req.query.phone === "string"
-        ? req.query.phone.replace(/[\s-]/g, "").trim()
+        ? normalizePhilippinePhone(req.query.phone)
         : undefined;
+
+    // Validate normalized PH mobile format when `?phone=` is provided (SRS §5.2)
+    if (phoneParam !== undefined && !PH_PHONE_REGEX.test(phoneParam)) {
+      return res.status(422).json({
+        error: "VALIDATION_FAILED",
+        message: "Phone must be a valid 11-digit Philippine mobile (09XXXXXXXXX)."
+      });
+    }
 
     const db = getDatabase();
     const row = db
@@ -152,9 +172,20 @@ appointmentsRouter.patch("/:referenceCode/status", async (req, res) => {
     const parseResult = updateStatusSchema.safeParse(req.body);
 
     if (!parseResult.success) {
-      return res.status(400).json({
-        error: "INVALID_STATUS",
-        message: "Invalid status value provided. Must be Confirmed, Completed, No-Show, or Cancelled."
+      // Distinguish invalid status enum (400) from malformed optional customerPhone (422)
+      const hasStatusError = parseResult.error.issues.some((issue) => issue.path[0] === "status");
+      if (hasStatusError) {
+        return res.status(400).json({
+          error: "INVALID_STATUS",
+          message:
+            "Invalid status value provided. Must be Confirmed, Completed, No-Show, or Cancelled."
+        });
+      }
+
+      return res.status(422).json({
+        error: "VALIDATION_FAILED",
+        message: "Invalid status update payload.",
+        details: parseResult.error.format()
       });
     }
 
