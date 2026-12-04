@@ -125,3 +125,53 @@ export function timeToMinutes(time24: string): number {
   const [h, m] = time24.split(":").map(Number);
   return h * 60 + m;
 }
+
+/**
+ * Computes the current calendar date (`YYYY-MM-DD`) and elapsed minutes since midnight
+ * in `Asia/Manila` (`UTC+8`), independent of the browser's local timezone.
+ *
+ * @param {Date} [referenceNow=new Date()] - Optional Date reference for deterministic evaluation.
+ * @returns {{ date: string; minutes: number }} Current Manila date and minutes elapsed since 00:00.
+ */
+export function getManilaNow(referenceNow: Date = new Date()): { date: string; minutes: number } {
+  // Philippines observes fixed UTC+8 year-round without DST
+  const manilaUtcView = new Date(referenceNow.getTime() + 8 * 60 * 60 * 1000);
+  const year = manilaUtcView.getUTCFullYear();
+  const month = String(manilaUtcView.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(manilaUtcView.getUTCDate()).padStart(2, "0");
+  const minutes = manilaUtcView.getUTCHours() * 60 + manilaUtcView.getUTCMinutes();
+
+  return {
+    date: `${year}-${month}-${day}`,
+    minutes
+  };
+}
+
+/**
+ * Evaluates whether a candidate `(dateStr, startTime)` slot has already passed in `Asia/Manila`.
+ * Used by the Customer SlotPicker to label elapsed slots as "Past" rather than "Booked".
+ *
+ * @param {string} dateStr - Calendar date in YYYY-MM-DD format (Asia/Manila).
+ * @param {string} startTime - 24-hour start time in HH:mm format.
+ * @param {Date} [referenceNow=new Date()] - Optional Date reference for deterministic evaluation.
+ * @returns {boolean} True if the date is before Manila today, or today with startTime <= current Manila minute.
+ */
+export function isPastManilaSlot(
+  dateStr: string,
+  startTime: string,
+  referenceNow: Date = new Date()
+): boolean {
+  const { date: todayManila, minutes: currentManilaMinutes } = getManilaNow(referenceNow);
+
+  // Any calendar date strictly before today in Manila is entirely in the past
+  if (dateStr < todayManila) {
+    return true;
+  }
+
+  // On today's date, slots whose start time is at or before the current Manila minute have elapsed
+  if (dateStr === todayManila) {
+    return timeToMinutes(startTime) <= currentManilaMinutes;
+  }
+
+  return false;
+}

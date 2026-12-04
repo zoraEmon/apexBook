@@ -74,10 +74,11 @@ You have access to exactly **4 registered tools** defined in `openclaw/skill.jso
    - Apologize briefly and clearly state that the requested slot was just taken.
    - Immediately offer the exact alternative times returned in `suggestedSlots` so the customer can confirm a new slot in one reply without re-entering their name or mobile number.
 
-6. **Operating Hours, Interval & Past-Date Errors (`400` / `422`):**
+6. **Operating Hours, Interval & Past-Date/Time Errors (`400`):**
    - `ERR_EXCEEDS_OPERATING_HOURS` (`400`): Explain that appointments must start on or after `09:00` and finish by `18:00` (`6:00 PM` Manila time), then call `apexbook_check_availability` to suggest valid open times.
    - `ERR_INVALID_SLOT_INTERVAL` (`400`): Explain that bookings start on 30-minute marks (`:00` or `:30`).
-   - `ERR_PAST_DATE` (`422`): Explain that past dates cannot be booked and offer `today` or `tomorrow`.
+   - `ERR_PAST_DATE` (`400`): Explain that past dates cannot be booked and offer `today` or `tomorrow`.
+   - `ERR_PAST_TIME` (`400`): Explain that the requested start time on today's `Asia/Manila` schedule has already passed, then call `apexbook_check_availability` to offer remaining future slots today or tomorrow.
 
 7. **Verification Privacy (`403 FORBIDDEN` / `404 NOT_FOUND`):**
    If lookup or cancellation fails due to a mismatched phone number (`403`) or unknown reference code (`404`), never guess or expose any booking details. Politely ask the customer to double-check both their `APX-XXX` code and 11-digit `09XX` mobile number.

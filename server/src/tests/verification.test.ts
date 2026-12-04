@@ -341,7 +341,18 @@ describe("ApexBook Verification Matrix (TC-01 through TC-05)", () => {
     assert.equal(ineligibleBooking.status, 422);
     assert.equal(ineligibleBooking.body.error, "ERR_SPECIALIST_INELIGIBLE");
 
-    // 4. Past date rejected with 422 ERR_PAST_DATE
+    // 4. Past date rejected with 400 ERR_PAST_DATE (NFR-03) and past availability marked unavailable
+    const pastAvailRes = await apiRequest<AvailabilityResponse>(
+      `/api/availability?date=${yesterday}&serviceId=srv-01&specialistId=stf-01`
+    );
+    assert.equal(pastAvailRes.status, 200);
+    assert.ok(pastAvailRes.body.slots.length > 0, "Past date still returns slot grid");
+    assert.equal(
+      pastAvailRes.body.slots.every((s) => !s.available && s.availableSpecialistIds.length === 0),
+      true,
+      "All slots on a past Manila date must be marked unavailable"
+    );
+
     const pastDateRes = await apiRequest<ApiErrorResponse>("/api/appointments", {
       method: "POST",
       body: JSON.stringify({
@@ -354,7 +365,7 @@ describe("ApexBook Verification Matrix (TC-01 through TC-05)", () => {
         source: "WEB_PORTAL"
       })
     });
-    assert.equal(pastDateRes.status, 422);
+    assert.equal(pastDateRes.status, 400);
     assert.equal(pastDateRes.body.error, "ERR_PAST_DATE");
 
     // 5. "ANY" load-balancing on TOMORROW at 11:30 for srv-01:
@@ -563,5 +574,108 @@ describe("ApexBook Verification Matrix (TC-01 through TC-05)", () => {
     );
     assert.equal(completeCollision.status, 409);
     assert.equal(completeCollision.body.error, "ERR_SLOT_TAKEN");
+  });
+
+  it("TC-07 (NFR-03 / #21): Rejects past start times on today's Asia/Manila date (400) and marks past slots unavailable", async (t) => {
+    // Pin wall-clock to 2026-12-04 14:15 Asia/Manila (06:15 UTC) for deterministic intra-day assertions
+    t.mock.timers.enable({
+      apis: ["Date"],
+      now: new Date("2026-12-04T06:15:00.000Z")
+    });
+
+    try {
+      await apiRequest<DemoResetResponse>("/api/demo/reset", { method: "POST" });
+
+      const today = "2026-12-04";
+      const yesterday = "2026-12-03";
+
+      // 1. GET /api/availability on today must mark 09:00..14:00 unavailable and 14:30 open for stf-03
+      const todayAvail = await apiRequest<AvailabilityResponse>(
+        `/api/availability?date=${today}&serviceId=srv-01&specialistId=stf-03`
+      );
+      assert.equal(todayAvail.status, 200);
+
+      for (const slot of todayAvail.body.slots) {
+        if (slot.startTime <= "14:00") {
+          assert.equal(
+            slot.available,
+            false,
+            `Elapsed slot ${slot.startTime} at 14:15 Manila must be unavailable`
+          );
+          assert.deepEqual(slot.availableSpecialistIds, []);
+        }
+      }
+
+      const slot1430 = todayAvail.body.slots.find((s) => s.startTime === "14:30");
+      assert.equal(slot1430?.available, true, "Future unbooked slot 14:30 at 14:15 Manila must remain available");
+      assert.deepEqual(slot1430?.availableSpecialistIds, ["stf-03"]);
+
+      // Seeded active booking at 15:30 on today for stf-03 must remain unavailable
+      const slot1530 = todayAvail.body.slots.find((s) => s.startTime === "15:30");
+      assert.equal(slot1530?.available, false, "Booked future slot 15:30 must stay unavailable");
+
+      // 2. GET /api/availability on yesterday must return every slot unavailable
+      const yesterdayAvail = await apiRequest<AvailabilityResponse>(
+        `/api/availability?date=${yesterday}&serviceId=srv-01&specialistId=stf-03`
+      );
+      assert.equal(yesterdayAvail.status, 200);
+      assert.equal(
+        yesterdayAvail.body.slots.every((s) => !s.available && s.availableSpecialistIds.length === 0),
+        true,
+        "Every slot on a past calendar date must be unavailable"
+      );
+
+      // 3. POST /api/appointments for a past start time on today (14:00 at 14:15) -> 400 ERR_PAST_TIME (not 409)
+      const pastTimeToday = await apiRequest<ApiErrorResponse>("/api/appointments", {
+        method: "POST",
+        body: JSON.stringify({
+          serviceId: "srv-01",
+          specialistId: "stf-03",
+          date: today,
+          startTime: "14:00",
+          customerName: "Past Time Customer",
+          customerPhone: "09171234567",
+          source: "WEB_PORTAL"
+        })
+      });
+      assert.equal(pastTimeToday.status, 400);
+      assert.equal(pastTimeToday.body.error, "ERR_PAST_TIME");
+
+      // 4. POST /api/appointments for a future open slot on today (14:30 at 14:15) -> 201 Created
+      const futureSlotToday = await apiRequest<Appointment>("/api/appointments", {
+        method: "POST",
+        body: JSON.stringify({
+          serviceId: "srv-01",
+          specialistId: "stf-03",
+          date: today,
+          startTime: "14:30",
+          customerName: "Future Today Customer",
+          customerPhone: "09171234567",
+          source: "OPENCLAW_BOT"
+        })
+      });
+      assert.equal(futureSlotToday.status, 201);
+      assert.match(futureSlotToday.body.referenceCode, /^APX-[A-Z0-9]{3}$/);
+
+      // 5. Exact start-minute boundary: advance mocked clock to 15:00 Manila -> 15:00 is now rejected with 400
+      t.mock.timers.setTime(new Date("2026-12-04T07:00:00.000Z").getTime());
+
+      const exactBoundaryRes = await apiRequest<ApiErrorResponse>("/api/appointments", {
+        method: "POST",
+        body: JSON.stringify({
+          serviceId: "srv-01",
+          specialistId: "stf-03",
+          date: today,
+          startTime: "15:00",
+          customerName: "Exact Minute Customer",
+          customerPhone: "09171234567",
+          source: "WEB_PORTAL"
+        })
+      });
+      assert.equal(exactBoundaryRes.status, 400);
+      assert.equal(exactBoundaryRes.body.error, "ERR_PAST_TIME");
+    } finally {
+      t.mock.timers.reset();
+    }
   });
 });

@@ -19,6 +19,7 @@ import {
   getAvailableSlots,
   intervalsOverlap,
   isPastManilaDate,
+  isPastManilaTimeOnToday,
   isSpecialistEligibleForService,
   minutesToTime,
   selectBestSpecialist,
@@ -163,17 +164,20 @@ export class BookingService {
    *
    * @param {CreateAppointmentRequest} payload - Validated booking creation request.
    * @returns {Promise<Appointment>} Persisted Appointment with generated `APX-XXX` reference code.
-   * @throws {BookingServiceError} 400 (operating hours/interval), 404 (service not found),
-   *   409 (slot taken with nearest `suggestedSlots`), or 422 (past date / specialist ineligible).
+   * @throws {BookingServiceError} 400 (past date/time, operating hours, or slot interval),
+   *   404 (service not found), 409 (slot taken with nearest `suggestedSlots`), or 422 (specialist ineligible).
    */
   static async createBooking(payload: CreateAppointmentRequest): Promise<Appointment> {
     return await bookingMutex.runExclusive(async () => {
       const db = getDatabase();
 
-      // 1. Reject bookings on past calendar dates relative to Asia/Manila (NFR-03)
-      if (isPastManilaDate(payload.date)) {
+      // Capture a single Asia/Manila clock snapshot for the entire booking validation transaction
+      const now = new Date();
+
+      // 1. Reject bookings on past calendar dates relative to Asia/Manila with HTTP 400 (NFR-03)
+      if (isPastManilaDate(payload.date, now)) {
         throw new BookingServiceError(
-          422,
+          400,
           "ERR_PAST_DATE",
           `Cannot book an appointment on a past date (${payload.date}). Please select today or a future date.`
         );
@@ -226,13 +230,23 @@ export class BookingService {
         );
       }
 
-      // 5. Execute availability re-check and INSERT atomically inside SQLite BEGIN IMMEDIATE transaction
+      // 5. Reject elapsed start times on today's Asia/Manila date with HTTP 400 before conflict check (NFR-03)
+      if (isPastManilaTimeOnToday(payload.date, payload.startTime, now)) {
+        throw new BookingServiceError(
+          400,
+          "ERR_PAST_TIME",
+          `Cannot book a past time slot (${payload.startTime}) on today's date (${payload.date} Asia/Manila). Please select a future time slot or another date.`
+        );
+      }
+
+      // 6. Execute availability re-check and INSERT atomically inside SQLite BEGIN IMMEDIATE transaction
       const executeAtomicInsert = db.transaction((): Appointment => {
         const slots = getAvailableSlots(
           payload.date,
           payload.serviceId,
           durationMinutes,
-          payload.specialistId
+          payload.specialistId,
+          now
         );
         const targetSlot = slots.find((s) => s.startTime === payload.startTime);
 

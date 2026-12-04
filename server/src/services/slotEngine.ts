@@ -10,8 +10,17 @@
 
 import { CONFIG } from "../config.js";
 import { getDatabase } from "../db/database.js";
-import { getManilaDateString } from "../db/seeder.js";
 import { Specialist, TimeSlot } from "@apexbook/shared";
+
+/**
+ * Snapshot of the current wall-clock date and time in Asia/Manila (UTC+8).
+ */
+export interface ManilaNow {
+  /** Calendar date in YYYY-MM-DD format anchored to Asia/Manila. */
+  date: string;
+  /** Elapsed whole minutes since 00:00 Asia/Manila (0–1439). */
+  minutes: number;
+}
 
 /**
  * Raw SQLite row shape for records fetched from the `specialists` table.
@@ -88,15 +97,84 @@ export function intervalsOverlap(
 }
 
 /**
+ * Computes the current calendar date (`YYYY-MM-DD`) and elapsed minutes since midnight
+ * anchored strictly to `Asia/Manila` (`UTC+8`), independent of the host OS timezone.
+ *
+ * @param {Date} [referenceNow=new Date()] - Optional clock reference for deterministic testing.
+ * @returns {ManilaNow} Current Manila calendar date and minutes elapsed since 00:00.
+ */
+export function getManilaNow(referenceNow: Date = new Date()): ManilaNow {
+  // Philippines observes fixed UTC+8 year-round (no DST), so shifting UTC epoch by +8h is exact
+  const manilaEpochMs = referenceNow.getTime() + 8 * 60 * 60 * 1000;
+  const manilaUtcView = new Date(manilaEpochMs);
+
+  const year = manilaUtcView.getUTCFullYear();
+  const month = String(manilaUtcView.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(manilaUtcView.getUTCDate()).padStart(2, "0");
+  const minutes = manilaUtcView.getUTCHours() * 60 + manilaUtcView.getUTCMinutes();
+
+  return {
+    date: `${year}-${month}-${day}`,
+    minutes
+  };
+}
+
+/**
  * Checks whether a YYYY-MM-DD calendar date is strictly earlier than today in Asia/Manila (UTC+8).
  *
  * @param {string} dateStr - Calendar date in YYYY-MM-DD format.
+ * @param {Date} [referenceNow=new Date()] - Optional clock reference for deterministic testing.
  * @returns {boolean} True if the date is in the past relative to Manila today.
  */
-export function isPastManilaDate(dateStr: string): boolean {
-  const todayManila = getManilaDateString(0);
+export function isPastManilaDate(dateStr: string, referenceNow: Date = new Date()): boolean {
+  const { date: todayManila } = getManilaNow(referenceNow);
   // Lexicographical comparison is exact for ISO YYYY-MM-DD strings
   return dateStr < todayManila;
+}
+
+/**
+ * Checks whether a 24-hour "HH:mm" start time on today's Manila calendar date has already
+ * passed (or already started) relative to the current Asia/Manila clock (NFR-03).
+ *
+ * @param {string} dateStr - Target calendar date in YYYY-MM-DD format (Asia/Manila).
+ * @param {string} startTime - Candidate 24-hour start time in HH:mm format.
+ * @param {Date} [referenceNow=new Date()] - Optional clock reference for deterministic testing.
+ * @returns {boolean} True if `dateStr` is Manila today and `startTime` is <= current Manila time.
+ */
+export function isPastManilaTimeOnToday(
+  dateStr: string,
+  startTime: string,
+  referenceNow: Date = new Date()
+): boolean {
+  const { date: todayManila, minutes: currentManilaMinutes } = getManilaNow(referenceNow);
+
+  // Only today's date requires intra-day time comparison; future dates are never past
+  if (dateStr !== todayManila) {
+    return false;
+  }
+
+  // Treat slots at or before the current Manila minute as elapsed so already-started slots cannot be booked
+  return timeToMinutes(startTime) <= currentManilaMinutes;
+}
+
+/**
+ * Evaluates whether a given `(date, startTime)` slot is in the past relative to Asia/Manila (UTC+8).
+ * Returns true for any past calendar date OR any elapsed start time on today's Manila date.
+ *
+ * @param {string} dateStr - Calendar date in YYYY-MM-DD format (Asia/Manila).
+ * @param {string} startTime - Candidate 24-hour start time in HH:mm format.
+ * @param {Date} [referenceNow=new Date()] - Optional clock reference for deterministic testing.
+ * @returns {boolean} True if the slot is in the past and cannot be booked.
+ */
+export function isPastManilaSlot(
+  dateStr: string,
+  startTime: string,
+  referenceNow: Date = new Date()
+): boolean {
+  return (
+    isPastManilaDate(dateStr, referenceNow) ||
+    isPastManilaTimeOnToday(dateStr, startTime, referenceNow)
+  );
 }
 
 /**
@@ -137,20 +215,23 @@ export function isSpecialistEligibleForService(serviceId: string, specialistId: 
 
 /**
  * Dynamically computes all 30-minute candidate slots for a given date, service, and specialist.
- * Enforces the 18:00 closing boundary rule (S + D <= 1080) and checks collisions exclusively
- * against active ('Confirmed' or 'Completed') appointments.
+ * Enforces the 18:00 closing boundary rule (S + D <= 1080), marks past dates and elapsed
+ * start times on today's Asia/Manila date as unavailable (NFR-03), and checks collisions
+ * exclusively against active ('Confirmed' or 'Completed') appointments.
  *
  * @param {string} date - Target date in YYYY-MM-DD format (Asia/Manila).
  * @param {string} serviceId - Target ServiceItem.id.
  * @param {number} durationMinutes - Service duration in minutes (30, 60, or 90).
  * @param {string} [requestedSpecialistId="ANY"] - Specific Specialist.id or "ANY".
+ * @param {Date} [referenceNow=new Date()] - Optional clock reference for deterministic testing.
  * @returns {TimeSlot[]} Ordered list of TimeSlot objects with availability flags and free specialist IDs.
  */
 export function getAvailableSlots(
   date: string,
   serviceId: string,
   durationMinutes: number,
-  requestedSpecialistId: string = "ANY"
+  requestedSpecialistId: string = "ANY",
+  referenceNow: Date = new Date()
 ): TimeSlot[] {
   const db = getDatabase();
 
@@ -171,16 +252,24 @@ export function getAvailableSlots(
       ? eligibleSpecialists.filter((s) => s.id === requestedSpecialistId)
       : eligibleSpecialists;
 
+  // Capture current Asia/Manila clock snapshot once for consistent slot evaluation across the loop
+  const { date: todayManila, minutes: currentManilaMinutes } = getManilaNow(referenceNow);
+  const isPastDate = date < todayManila;
+  const isToday = date === todayManila;
+
   // 2. Query only active appointments (Cancelled and No-Show immediately release their slots)
-  const activeAppts = db
-    .prepare(
-      `
+  // Skip DB query entirely for past calendar dates since every slot is unconditionally unavailable
+  const activeAppts = isPastDate
+    ? []
+    : (db
+        .prepare(
+          `
       SELECT id, specialist_id, start_time, end_time, status
       FROM appointments
       WHERE date = ? AND status IN ('Confirmed', 'Completed')
     `
-    )
-    .all(date) as DBAppointmentRow[];
+        )
+        .all(date) as DBAppointmentRow[]);
 
   // 3. Iterate 30-minute candidate intervals across operating hours (09:00 - 18:00)
   const slots: TimeSlot[] = [];
@@ -191,6 +280,17 @@ export function getAvailableSlots(
 
     // Enforce closing boundary rule: S_new + D <= 1080 (18:00)
     if (eMin > END_MINUTES) {
+      continue;
+    }
+
+    // Mark past calendar dates and elapsed start times on today's Manila date unavailable (NFR-03)
+    if (isPastDate || (isToday && sMin <= currentManilaMinutes)) {
+      slots.push({
+        startTime: minutesToTime(sMin),
+        endTime: minutesToTime(eMin),
+        available: false,
+        availableSpecialistIds: []
+      });
       continue;
     }
 
