@@ -151,16 +151,23 @@ Retrieves booking details for status checks. When queried via OpenClaw, requires
 ### 4.5 `PATCH /api/appointments/:referenceCode/status`
 * **Optional Headers:**
   * `X-ApexBook-Source: ADMIN_DASHBOARD | WEB_PORTAL | OPENCLAW_BOT`
-  * `X-ApexBook-Admin-Key: <server-configured ADMIN_API_KEY>` (mandatory for `ADMIN_DASHBOARD` privileges)
+  * `X-ApexBook-Admin-Key: <server-provisioned ADMIN_API_KEY>` (for non-browser server-to-server admin clients; browser AdminView instead authenticates via an `HttpOnly; SameSite=Strict` session cookie issued by `POST /api/admin/session` so `ADMIN_API_KEY` is never exposed in the client bundle)
 * **Request Payload (strict — unknown/deprecated fields such as `isBotRequest` are rejected with `422 VALIDATION_FAILED`):**
   `{ "status": "Confirmed" | "Completed" | "No-Show" | "Cancelled", "customerPhone"?: "09171234567", "source"?: "ADMIN_DASHBOARD" | "WEB_PORTAL" | "OPENCLAW_BOT" }`
 * **Business Rules (Fail-Closed Authorization):**
+  * `ADMIN_API_KEY` must be explicitly provisioned on the server; there is no hardcoded default key, and an unconfigured key fails closed across all environments.
   * If both `X-ApexBook-Source` and `body.source` are supplied and disagree, the server rejects the request with HTTP `403 FORBIDDEN`.
-  * `ADMIN_DASHBOARD` privileges are granted **only** when `X-ApexBook-Admin-Key` matches the server's configured `ADMIN_API_KEY` (verified via constant-time comparison; unconfigured `ADMIN_API_KEY` in `production` fails closed).
-  * Claiming `ADMIN_DASHBOARD` (via header or body) without valid admin credentials, or supplying an invalid `X-ApexBook-Admin-Key`, is rejected with HTTP `401 UNAUTHORIZED`.
+  * `ADMIN_DASHBOARD` privileges are granted **only** when the request carries a valid server-issued `HttpOnly` admin session cookie (`apexbook_admin_session`) or a valid `X-ApexBook-Admin-Key` header verified via constant-time comparison (`crypto.timingSafeEqual`).
+  * Claiming `ADMIN_DASHBOARD` (via header or body) without a verified admin session/key, or supplying an invalid `X-ApexBook-Admin-Key` header, is rejected with HTTP `401 UNAUTHORIZED`.
   * When `X-ApexBook-Source` and `body.source` are omitted by an unauthenticated caller, the server **fails closed** to restricted non-admin self-service (`WEB_PORTAL`), never `ADMIN_DASHBOARD`.
   * Server-verified `ADMIN_DASHBOARD` requests may transition freely across all valid statuses (subject to `409 ERR_SLOT_TAKEN` reactivation conflict checks).
-  * Non-admin or unauthenticated requests (`OPENCLAW_BOT`, `WEB_PORTAL`, or omitted source) may only set `status = "Cancelled"` and must match the stored `customerPhone` (`403 FORBIDDEN` otherwise).
+  * Non-admin or unauthenticated requests (`OPENCLAW_BOT`, `WEB_PORTAL`, or omitted source) may only set `status = "Cancelled"` and must match the stored `customerPhone` (`403 FORBIDDEN` otherwise), even if the browser also holds an admin session cookie.
+
+### 4.5.1 `GET / POST / DELETE /api/admin/session`
+Manages server-side opaque `HttpOnly; SameSite=Strict` admin sessions for the Web Portal AdminView without exposing `ADMIN_API_KEY` to browser JavaScript:
+* `GET /api/admin/session` — Returns `{ "authenticated": boolean, "configured": boolean }` (`200 OK`).
+* `POST /api/admin/session` — Accepts `{ "adminKey": string }` (or `X-ApexBook-Admin-Key`), verifies against `process.env.ADMIN_API_KEY` in constant time, and sets an `HttpOnly; SameSite=Strict; Path=/api` session cookie (`200 OK`, or `401 UNAUTHORIZED` on missing/invalid/unconfigured key).
+* `DELETE /api/admin/session` — Revokes the server-side session token and expires the cookie (`200 OK`).
 
 ### 4.6 `POST /api/demo/reset`
 Atomically clears the `appointments` table, re-seeds the 4 default services, 3 specialists, and 7 sample appointments distributed across `TODAY` and `TOMORROW`, and broadcasts `DEMO_RESET`.

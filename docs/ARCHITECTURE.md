@@ -381,10 +381,24 @@ sequenceDiagram
 
 #### 5. Status Transition
 * **`PATCH /api/appointments/:referenceCode/status`**
-* **Request:** `{ "status": "Completed" | "No-Show" | "Cancelled", "customerPhone": "09171234567" }`
-* **Rule:** OpenClaw can only trigger `"Cancelled"` and must supply matching phone. Admin can trigger any valid transition.
+* **Optional Headers:**
+  * `X-ApexBook-Source: ADMIN_DASHBOARD | WEB_PORTAL | OPENCLAW_BOT`
+  * `X-ApexBook-Admin-Key: <server-provisioned ADMIN_API_KEY>` (for server-to-server admin clients; browser AdminView uses the `HttpOnly; SameSite=Strict` cookie issued by `/api/admin/session` so `ADMIN_API_KEY` never enters the client bundle)
+* **Request Payload (strict — unknown/deprecated fields such as `isBotRequest` return `422 VALIDATION_FAILED`):**
+  `{ "status": "Confirmed" | "Completed" | "No-Show" | "Cancelled", "customerPhone"?: "09171234567", "source"?: "ADMIN_DASHBOARD" | "WEB_PORTAL" | "OPENCLAW_BOT" }`
+* **Authorization Rules (Fail-Closed, aligned with SRS §4.5):**
+  * Conflicting `X-ApexBook-Source` header vs `body.source` returns `403 FORBIDDEN`.
+  * `ADMIN_DASHBOARD` transitions require a verified `HttpOnly` admin session cookie (`/api/admin/session`) or valid `X-ApexBook-Admin-Key` matching the explicitly provisioned server `ADMIN_API_KEY` (`401 UNAUTHORIZED` if missing, invalid, or unconfigured).
+  * Omitting `source` and `X-ApexBook-Source` without verified admin authentication fails closed to restricted `WEB_PORTAL` self-service (never `ADMIN_DASHBOARD`).
+  * Non-admin / unauthenticated channels (`OPENCLAW_BOT`, `WEB_PORTAL`, or omitted source) may only set `status = "Cancelled"` with a matching `customerPhone` (`403 FORBIDDEN` otherwise).
+  * Verified `ADMIN_DASHBOARD` requests may apply any valid status transition (subject to `409 ERR_SLOT_TAKEN` reactivation conflict checks).
 
-#### 6. Demo Reset
+#### 6. Admin Session Management
+* **`GET /api/admin/session`** — Returns `{ "authenticated": boolean, "configured": boolean }` without exposing `ADMIN_API_KEY`.
+* **`POST /api/admin/session`** — Verifies `{ "adminKey": string }` (or `X-ApexBook-Admin-Key`) in constant time against server `ADMIN_API_KEY` and sets an `HttpOnly; SameSite=Strict; Path=/api` session cookie (`401 UNAUTHORIZED` if invalid or unconfigured).
+* **`DELETE /api/admin/session`** — Revokes the server-side admin session and clears the cookie.
+
+#### 7. Demo Reset
 * **`POST /api/demo/reset`**
 * **Response (`200 OK`):** `{ "message": "Demo data reset successfully", "appointmentsCount": 7 }`
 

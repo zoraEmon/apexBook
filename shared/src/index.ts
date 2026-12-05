@@ -359,8 +359,21 @@ export interface UpdateStatusRequest {
   status: BookingStatus;
   /** Customer mobile number; mandatory for non-admin (WEB_PORTAL / OPENCLAW_BOT / unauthenticated) cancellations. */
   customerPhone?: string;
-  /** Originating caller channel metadata; `ADMIN_DASHBOARD` requires a verified `X-ApexBook-Admin-Key` header (SRS §4.5). */
+  /**
+   * Originating caller channel metadata; `ADMIN_DASHBOARD` requires a verified server-side
+   * admin session (`HttpOnly` cookie via `/api/admin/session`) or `X-ApexBook-Admin-Key` header (SRS §4.5).
+   */
   source?: StatusUpdateSource;
+}
+
+/**
+ * Response payload for GET/POST/DELETE /api/admin/session.
+ */
+export interface AdminSessionStatusResponse {
+  /** True when the caller currently holds a server-verified admin session or valid admin key. */
+  authenticated: boolean;
+  /** True when `ADMIN_API_KEY` is explicitly provisioned on the server. */
+  configured: boolean;
 }
 
 /**

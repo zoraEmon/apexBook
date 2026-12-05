@@ -9,8 +9,8 @@
  */
 
 import {
-  APEXBOOK_ADMIN_KEY_HEADER,
   APEXBOOK_SOURCE_HEADER,
+  type AdminSessionStatusResponse,
   type ApiErrorResponse,
   type Appointment,
   type AvailabilityResponse,
@@ -20,17 +20,6 @@ import {
   type DemoResetResponse,
   type StatusUpdateSource
 } from "@apexbook/shared";
-
-/**
- * Admin API key sent exclusively on `ADMIN_DASHBOARD` status transition requests.
- * Uses `VITE_ADMIN_API_KEY` when configured, falling back to the local development key
- * only in Vite dev mode (`import.meta.env?.DEV`) so production builds and non-Vite
- * test runtimes fail closed without throwing when `import.meta.env` is absent.
- */
-const viteEnv = import.meta.env as ImportMetaEnv | undefined;
-const ADMIN_API_KEY: string =
-  viteEnv?.VITE_ADMIN_API_KEY ??
-  (viteEnv?.DEV ? "apexbook-dev-admin-key" : "");
 
 /**
  * Typed error class thrown when any ApexBook API endpoint returns a non-2xx HTTP response.
@@ -96,6 +85,7 @@ async function parseJsonSafely<T>(res: Response): Promise<T | ApiErrorResponse> 
  */
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    credentials: "include",
     ...init,
     headers: {
       "Content-Type": "application/json",
@@ -195,11 +185,7 @@ export function updateAppointmentStatus(
     headers[APEXBOOK_SOURCE_HEADER] = options.source;
   }
 
-  // Attach the admin credential header exclusively for Admin Dashboard mutations (never for customer/bot)
-  if (options?.source === "ADMIN_DASHBOARD" && ADMIN_API_KEY) {
-    headers[APEXBOOK_ADMIN_KEY_HEADER] = ADMIN_API_KEY;
-  }
-
+  // Admin privileges are verified server-side via HttpOnly session cookie (never bundled in JS)
   return requestJson<Appointment>(`/api/appointments/${encodedRef}/status`, {
     method: "PATCH",
     headers: Object.keys(headers).length > 0 ? headers : undefined,
@@ -208,6 +194,43 @@ export function updateAppointmentStatus(
       ...(options?.customerPhone ? { customerPhone: options.customerPhone } : {}),
       ...(options?.source ? { source: options.source } : {})
     })
+  });
+}
+
+/**
+ * Queries whether the current browser holds a server-verified `HttpOnly` admin session
+ * (`GET /api/admin/session`).
+ *
+ * @returns {Promise<AdminSessionStatusResponse>} Current authentication and server configuration flags.
+ */
+export function fetchAdminSession(): Promise<AdminSessionStatusResponse> {
+  return requestJson<AdminSessionStatusResponse>("/api/admin/session");
+}
+
+/**
+ * Exchanges a runtime operator-entered admin secret for a server-issued `HttpOnly`
+ * admin session cookie (`POST /api/admin/session`). The secret is never stored in the browser.
+ *
+ * @param {string} adminKey - Operator-supplied key matching the server's `ADMIN_API_KEY`.
+ * @returns {Promise<AdminSessionStatusResponse>} Confirmed authenticated session status.
+ * @throws {ApiError} 401 UNAUTHORIZED when the key is invalid or unconfigured on the server.
+ */
+export function createAdminSession(adminKey: string): Promise<AdminSessionStatusResponse> {
+  return requestJson<AdminSessionStatusResponse>("/api/admin/session", {
+    method: "POST",
+    body: JSON.stringify({ adminKey })
+  });
+}
+
+/**
+ * Revokes the active server-side admin session and clears the `HttpOnly` cookie
+ * (`DELETE /api/admin/session`).
+ *
+ * @returns {Promise<AdminSessionStatusResponse>} Updated unauthenticated session status.
+ */
+export function revokeAdminSession(): Promise<AdminSessionStatusResponse> {
+  return requestJson<AdminSessionStatusResponse>("/api/admin/session", {
+    method: "DELETE"
   });
 }
 

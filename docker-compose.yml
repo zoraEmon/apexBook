@@ -14,7 +14,9 @@ services:
       - TIMEZONE=Asia/Manila
       - DATABASE_PATH=/app/server/data/apexbook.db
       - CLIENT_ORIGIN=http://localhost:5173
-      - ADMIN_API_KEY=${ADMIN_API_KEY:-apexbook-dev-admin-key}
+      # Server-only secret required for ADMIN_DASHBOARD status transitions & /api/admin/session.
+      # Never pass this value to the client container or any VITE_* build variable.
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY must be set in your environment or .env file}
     volumes:
       # PERSISTENCE: Maps host directory to container data directory
       # This ensures appointments survive even if container is destroyed
@@ -36,7 +38,6 @@ services:
       - "5173:5173"
     environment:
       - VITE_API_URL=http://localhost:3001
-      - VITE_ADMIN_API_KEY=${ADMIN_API_KEY:-apexbook-dev-admin-key}
     depends_on:
       server:
         condition: service_healthy

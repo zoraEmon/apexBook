@@ -8,8 +8,8 @@
  * Architecture Role: Client Tier — Admin Dashboard Container (Epic 4).
  */
 
-import { useState } from "react";
-import { CalendarDays, Filter } from "lucide-react";
+import { type FormEvent, useEffect, useState } from "react";
+import { CalendarDays, Filter, KeyRound, Lock, ShieldCheck } from "lucide-react";
 import type {
   Appointment,
   BookingSource,
@@ -17,7 +17,13 @@ import type {
   ServiceItem,
   Specialist
 } from "@apexbook/shared";
-import { ApiError, updateAppointmentStatus } from "../../api/client";
+import {
+  ApiError,
+  createAdminSession,
+  fetchAdminSession,
+  revokeAdminSession,
+  updateAppointmentStatus
+} from "../../api/client";
 import { formatDateLabel, getManilaDateString } from "../../utils/format";
 import { KpiRibbon } from "./KpiRibbon";
 import { ScheduleGrid } from "./ScheduleGrid";
@@ -60,6 +66,80 @@ export function AdminView({
   const [statusFilter, setStatusFilter] = useState<"ALL" | BookingStatus>("ALL");
   const [updatingRef, setUpdatingRef] = useState<string | null>(null);
 
+  // Server-verified HttpOnly admin session state (never stores ADMIN_API_KEY in browser storage)
+  const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(false);
+  const [isAdminConfigured, setIsAdminConfigured] = useState<boolean>(true);
+  const [isSessionLoading, setIsSessionLoading] = useState<boolean>(true);
+  const [adminKeyInput, setAdminKeyInput] = useState<string>("");
+  const [isAuthenticating, setIsAuthenticating] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // Query GET /api/admin/session on mount to reflect any active server-issued HttpOnly session cookie
+  useEffect(() => {
+    let isMounted = true;
+    void fetchAdminSession()
+      .then((session) => {
+        if (isMounted) {
+          setIsAdminAuthenticated(session.authenticated);
+          setIsAdminConfigured(session.configured);
+        }
+      })
+      .catch(() => {
+        if (isMounted) {
+          setIsAdminAuthenticated(false);
+        }
+      })
+      .finally(() => {
+        if (isMounted) {
+          setIsSessionLoading(false);
+        }
+      });
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  /** Exchanges the operator-entered secret for an HttpOnly admin session cookie and clears input state. */
+  const handleUnlockAdminSession = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault();
+    const trimmedKey = adminKeyInput.trim();
+    if (!trimmedKey) {
+      setAuthError("Enter the server ADMIN_API_KEY to unlock admin status actions.");
+      return;
+    }
+
+    setIsAuthenticating(true);
+    setAuthError(null);
+    // Clear key from React input state immediately so the secret never lingers in memory
+    setAdminKeyInput("");
+    try {
+      const session = await createAdminSession(trimmedKey);
+      setIsAdminAuthenticated(session.authenticated);
+      setIsAdminConfigured(session.configured);
+      onNotify("Admin session unlocked — status actions are now enabled.");
+    } catch (err: unknown) {
+      setIsAdminAuthenticated(false);
+      setAuthError(err instanceof ApiError ? err.message : "Failed to verify admin credentials.");
+    } finally {
+      setIsAuthenticating(false);
+    }
+  };
+
+  /** Revokes the server-side admin session cookie immediately. */
+  const handleLockAdminSession = async (): Promise<void> => {
+    setIsAuthenticating(true);
+    try {
+      const session = await revokeAdminSession();
+      setIsAdminAuthenticated(session.authenticated);
+      setIsAdminConfigured(session.configured);
+      onNotify("Admin session locked.");
+    } catch {
+      onNotify("Unable to lock admin session. Please retry.");
+    } finally {
+      setIsAuthenticating(false);
+    }
+  };
+
   // Filter appointments for the active date scope (KPIs & timeline use this scope)
   const dateScopedAppointments =
     dateScope === "ALL" ? appointments : appointments.filter((a) => a.date === dateScope);
@@ -94,7 +174,12 @@ export function AdminView({
           : `${referenceCode} marked as ${status}.`
       );
     } catch (err: unknown) {
-      // Surface specific server conflict messages (e.g., 409 ERR_SLOT_TAKEN when restoring an occupied slot)
+      // If the server rejected the request as 401 UNAUTHORIZED, reflect locked session state
+      if (err instanceof ApiError && err.statusCode === 401) {
+        setIsAdminAuthenticated(false);
+        setAuthError(err.message);
+      }
+      // Surface specific server conflict/auth messages (e.g., 409 ERR_SLOT_TAKEN, 401 UNAUTHORIZED)
       const errorMessage =
         err instanceof ApiError
           ? err.message
@@ -177,6 +262,80 @@ export function AdminView({
         services={services}
         scopeLabel={scopeLabel}
       />
+
+      {/* Server-Verified Admin Session Control Bar (HttpOnly Cookie — Zero Bundled Secrets) */}
+      {!isSessionLoading && (
+        <div
+          className={`rounded-xl border px-4 py-3 text-xs ${
+            isAdminAuthenticated
+              ? "bg-emerald-50 border-emerald-200 text-emerald-900"
+              : "bg-amber-50 border-amber-200 text-amber-900"
+          }`}
+        >
+          {isAdminAuthenticated ? (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-2 font-semibold">
+                <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                <span>Admin Session Active (HttpOnly server session)</span>
+              </div>
+              <button
+                type="button"
+                disabled={isAuthenticating}
+                onClick={() => void handleLockAdminSession()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white border border-emerald-300 text-emerald-800 font-semibold hover:bg-emerald-100 disabled:opacity-50 transition"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                Lock Session
+              </button>
+            </div>
+          ) : !isAdminConfigured ? (
+            <div className="flex items-center gap-2 font-medium">
+              <Lock className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>
+                Admin status actions are disabled because <code>ADMIN_API_KEY</code> is not
+                provisioned on the server. Set <code>ADMIN_API_KEY</code> in the server environment
+                and restart to enable privileged status transitions.
+              </span>
+            </div>
+          ) : (
+            <form
+              onSubmit={(e) => void handleUnlockAdminSession(e)}
+              className="flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="inline-flex items-center gap-2 font-medium">
+                <KeyRound className="w-4 h-4 text-amber-700 shrink-0" />
+                <span>
+                  Admin status transitions require a verified server session. Enter{" "}
+                  <code>ADMIN_API_KEY</code> to unlock:
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="password"
+                  value={adminKeyInput}
+                  onChange={(e) => setAdminKeyInput(e.target.value)}
+                  placeholder="Server ADMIN_API_KEY"
+                  autoComplete="off"
+                  aria-label="Server admin API key"
+                  className="px-2.5 py-1.5 rounded-md border border-amber-300 bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-400"
+                />
+                <button
+                  type="submit"
+                  disabled={isAuthenticating}
+                  className="px-3 py-1.5 rounded-md bg-slate-900 text-white font-semibold hover:bg-slate-800 disabled:opacity-50 transition"
+                >
+                  {isAuthenticating ? "Verifying..." : "Unlock Admin"}
+                </button>
+              </div>
+              {authError && (
+                <p className="w-full text-red-700 font-medium" role="alert">
+                  {authError}
+                </p>
+              )}
+            </form>
+          )}
+        </div>
+      )}
 
       {/* Pure Tailwind Specialist Schedule Timeline Grid */}
       <ScheduleGrid

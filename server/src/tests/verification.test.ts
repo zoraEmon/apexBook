@@ -12,6 +12,7 @@
  * Target Timezone: Asia/Manila (UTC+8)
  */
 
+import { randomBytes } from "node:crypto";
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -25,24 +26,26 @@ import {
   getManilaNow,
   isPastManilaDate,
   timeToMinutes,
+  type AdminSessionStatusResponse,
   type ApiErrorResponse,
   type Appointment,
   type AvailabilityResponse,
   type DemoResetResponse
 } from "@apexbook/shared";
 
-// Point SQLite to an isolated temporary database before importing server modules
+// Point SQLite to an isolated temporary database and provision an ephemeral per-run admin secret
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "apexbook-test-"));
 process.env.DATABASE_PATH = path.join(tempDir, "test.db");
+const TEST_ADMIN_API_KEY = randomBytes(24).toString("hex");
+process.env.ADMIN_API_KEY = TEST_ADMIN_API_KEY;
 
 import { createApp } from "../index.js";
-import { DEFAULT_DEV_ADMIN_API_KEY } from "../config.js";
 import { closeDatabase } from "../db/database.js";
 import { getManilaDateString } from "../db/seeder.js";
 
 /** Reusable server-verified admin headers for authenticated Admin Dashboard test requests. */
 const ADMIN_AUTH_HEADERS: Record<string, string> = {
-  [APEXBOOK_ADMIN_KEY_HEADER]: DEFAULT_DEV_ADMIN_API_KEY,
+  [APEXBOOK_ADMIN_KEY_HEADER]: TEST_ADMIN_API_KEY,
   [APEXBOOK_SOURCE_HEADER]: "ADMIN_DASHBOARD"
 };
 
@@ -63,7 +66,7 @@ let baseUrl: string;
 async function apiRequest<T>(
   urlPath: string,
   options: RequestInit = {}
-): Promise<{ status: number; body: T }> {
+): Promise<{ status: number; body: T; headers: Headers }> {
   const res = await fetch(`${baseUrl}${urlPath}`, {
     ...options,
     headers: {
@@ -72,7 +75,7 @@ async function apiRequest<T>(
     }
   });
   const body = (await res.json()) as T;
-  return { status: res.status, body };
+  return { status: res.status, body, headers: res.headers };
 }
 
 /**
@@ -625,14 +628,13 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
     assert.equal(omittedSourceCancelNoPhone.status, 403);
     assert.equal(omittedSourceCancelNoPhone.body.error, "FORBIDDEN");
 
-    // 6d. Production fail-closed check: when NODE_ENV=production and ADMIN_API_KEY is unset,
-    //     even the dev fallback key must be rejected with 401 UNAUTHORIZED
+    // 6d. Unconfigured ADMIN_API_KEY fails closed across ALL environments (including development)
     const prevNodeEnv = process.env.NODE_ENV;
     const prevAdminKey = process.env.ADMIN_API_KEY;
     try {
-      process.env.NODE_ENV = "production";
+      process.env.NODE_ENV = "development";
       delete process.env.ADMIN_API_KEY;
-      const prodFailClosedRes = await apiRequest<ApiErrorResponse>(
+      const devFailClosedRes = await apiRequest<ApiErrorResponse>(
         `/api/appointments/${ref}/status`,
         {
           method: "PATCH",
@@ -643,8 +645,15 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
           })
         }
       );
-      assert.equal(prodFailClosedRes.status, 401);
-      assert.equal(prodFailClosedRes.body.error, "UNAUTHORIZED");
+      assert.equal(devFailClosedRes.status, 401);
+      assert.equal(devFailClosedRes.body.error, "UNAUTHORIZED");
+
+      const unconfiguredSessionRes = await apiRequest<AdminSessionStatusResponse>(
+        "/api/admin/session"
+      );
+      assert.equal(unconfiguredSessionRes.status, 200);
+      assert.equal(unconfiguredSessionRes.body.configured, false);
+      assert.equal(unconfiguredSessionRes.body.authenticated, false);
     } finally {
       if (prevNodeEnv === undefined) {
         delete process.env.NODE_ENV;
@@ -658,7 +667,95 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
       }
     }
 
-    // 6e. Server-verified Admin Dashboard request succeeds on non-cancel transitions without customerPhone
+    // 6e. HttpOnly admin session cookie flow (/api/admin/session) keeps ADMIN_API_KEY out of client JS
+    const initialSessionRes = await apiRequest<AdminSessionStatusResponse>("/api/admin/session");
+    assert.equal(initialSessionRes.status, 200);
+    assert.equal(initialSessionRes.body.configured, true);
+    assert.equal(initialSessionRes.body.authenticated, false);
+
+    const badSessionLogin = await apiRequest<ApiErrorResponse>("/api/admin/session", {
+      method: "POST",
+      body: JSON.stringify({ adminKey: "wrong-admin-key" })
+    });
+    assert.equal(badSessionLogin.status, 401);
+    assert.equal(badSessionLogin.body.error, "UNAUTHORIZED");
+
+    const validSessionLogin = await apiRequest<AdminSessionStatusResponse>("/api/admin/session", {
+      method: "POST",
+      body: JSON.stringify({ adminKey: TEST_ADMIN_API_KEY })
+    });
+    assert.equal(validSessionLogin.status, 200);
+    assert.equal(validSessionLogin.body.authenticated, true);
+
+    const setCookieHeader = validSessionLogin.headers.get("set-cookie") ?? "";
+    assert.ok(setCookieHeader.includes("apexbook_admin_session="), "Must issue opaque session cookie");
+    assert.ok(setCookieHeader.includes("HttpOnly"), "Admin session cookie must be HttpOnly");
+    assert.ok(setCookieHeader.includes("SameSite=Strict"), "Admin session cookie must be SameSite=Strict");
+    const sessionCookiePair = setCookieHeader.split(";")[0] ?? "";
+
+    // Authenticated cookie permits ADMIN_DASHBOARD transitions without sending X-ApexBook-Admin-Key
+    const cookieAdminComplete = await apiRequest<Appointment>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: {
+          Cookie: sessionCookiePair,
+          [APEXBOOK_SOURCE_HEADER]: "ADMIN_DASHBOARD"
+        },
+        body: JSON.stringify({
+          status: "Completed",
+          source: "ADMIN_DASHBOARD"
+        })
+      }
+    );
+    assert.equal(cookieAdminComplete.status, 200);
+    assert.equal(cookieAdminComplete.body.status, "Completed");
+
+    // Least privilege: explicit OPENCLAW_BOT channel remains restricted even when admin cookie is sent
+    const cookieWithBotSource = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: {
+          Cookie: sessionCookiePair,
+          [APEXBOOK_SOURCE_HEADER]: "OPENCLAW_BOT"
+        },
+        body: JSON.stringify({
+          status: "No-Show",
+          customerPhone: "09175558899",
+          source: "OPENCLAW_BOT"
+        })
+      }
+    );
+    assert.equal(cookieWithBotSource.status, 403);
+    assert.equal(cookieWithBotSource.body.error, "FORBIDDEN");
+
+    // Revoking the session immediately invalidates the cookie
+    const logoutRes = await apiRequest<AdminSessionStatusResponse>("/api/admin/session", {
+      method: "DELETE",
+      headers: { Cookie: sessionCookiePair }
+    });
+    assert.equal(logoutRes.status, 200);
+    assert.equal(logoutRes.body.authenticated, false);
+
+    const revokedCookieAttempt = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: {
+          Cookie: sessionCookiePair,
+          [APEXBOOK_SOURCE_HEADER]: "ADMIN_DASHBOARD"
+        },
+        body: JSON.stringify({
+          status: "Confirmed",
+          source: "ADMIN_DASHBOARD"
+        })
+      }
+    );
+    assert.equal(revokedCookieAttempt.status, 401);
+    assert.equal(revokedCookieAttempt.body.error, "UNAUTHORIZED");
+
+    // 6f. Server-to-server X-ApexBook-Admin-Key request succeeds on non-cancel transitions without customerPhone
     const verifiedAdminComplete = await apiRequest<Appointment>(
       `/api/appointments/${ref}/status`,
       {
