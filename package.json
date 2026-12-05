@@ -9,14 +9,15 @@
     "client"
   ],
   "scripts": {
-    "dev": "npm run dev --workspaces --if-present",
-    "dev:server": "npm run dev --workspace=server",
-    "dev:client": "npm run dev --workspace=client",
+    "build:shared": "npm run build --workspace=shared",
+    "dev": "npm run build:shared && npm run dev --workspaces --if-present",
+    "dev:server": "npm run build:shared && npm run dev --workspace=server",
+    "dev:client": "npm run build:shared && npm run dev --workspace=client",
     "build": "npm run build --workspaces --if-present",
     "start": "npm run start --workspace=server",
     "lint": "npm run lint --workspaces --if-present",
-    "test": "npm run test --workspaces --if-present && npm run test:openclaw",
-    "test:openclaw": "tsx --test openclaw/e2e.test.ts"
+    "test": "npm run build:shared && npm run test --workspaces --if-present && npm run test:openclaw",
+    "test:openclaw": "npm run build:shared && tsx --test openclaw/e2e.test.ts"
   },
   "keywords": [
     "appointment",

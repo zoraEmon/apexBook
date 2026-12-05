@@ -58,7 +58,7 @@
   - **Acceptance Criteria:**
     - **Given** an ineligible specialist (`stf-03` for `srv-04`), **When** calling `GET /api/availability` or `POST /api/appointments`, **Then** the server returns `422` with `error: "ERR_SPECIALIST_INELIGIBLE"`.
     - **Given** a `90`-minute service (`srv-04`) at `17:00` or `17:30`, **When** calling `POST /api/appointments`, **Then** the server returns `400` with `error: "ERR_EXCEEDS_OPERATING_HOURS"`.
-    - **Given** a date earlier than Manila `TODAY`, **When** calling `POST /api/appointments`, **Then** the server returns `422` with `error: "ERR_PAST_DATE"`.
+    - **Given** a date earlier than Manila `TODAY` or an elapsed start time on Manila `TODAY`, **When** calling `POST /api/appointments`, **Then** the server returns `400` with `error: "ERR_PAST_DATE"` or `"ERR_PAST_TIME"` (and `GET /api/availability` marks past slots `available: false`).
     - **Given** a `startTime` not aligned to 30-minute increments (e.g. `09:15`), **When** calling `POST /api/appointments`, **Then** the server returns `400` with `error: "ERR_INVALID_SLOT_INTERVAL"`.
 - [x] **Task 2.3: Atomic SQLite Transactions, SSE Heartbeat & Strict Typing (`server/src/`)**
   - **User Story:** *As a* system architect ensuring zero double-bookings and reliable real-time updates, *I want* slot checks + inserts and status updates wrapped in serialized SQLite `BEGIN IMMEDIATE` transactions, a 25-second SSE heartbeat, case-insensitive `APX-XXX` lookup normalization, and zero `any` types with full `GEMINI.md` comments, *so that* concurrent multi-channel writes remain atomic and browser SSE connections never silently drop.

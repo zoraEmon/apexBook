@@ -1,6 +1,9 @@
 import { getDatabase } from "./database.js";
-import { ServiceItem, Specialist } from "@apexbook/shared";
+import { getManilaDateString, ServiceItem, Specialist } from "@apexbook/shared";
 import { v4 as uuidv4 } from "uuid";
+
+// Re-export shared DST-safe Asia/Manila date helper for existing server/test imports
+export { getManilaDateString };
 
 export const SEED_SERVICES: ServiceItem[] = [
   {
@@ -60,20 +63,6 @@ export const SEED_SPECIALISTS: Specialist[] = [
     serviceIds: ["srv-01", "srv-03"]
   }
 ];
-
-export function getManilaDateString(offsetDays = 0): string {
-  const now = new Date();
-  // Adjust to UTC+8 (Asia/Manila)
-  const utc = now.getTime() + now.getTimezoneOffset() * 60000;
-  const manilaTime = new Date(utc + 3600000 * 8);
-  if (offsetDays !== 0) {
-    manilaTime.setDate(manilaTime.getDate() + offsetDays);
-  }
-  const year = manilaTime.getFullYear();
-  const month = String(manilaTime.getMonth() + 1).padStart(2, "0");
-  const day = String(manilaTime.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
 
 export function seedDatabase(): { servicesCount: number; specialistsCount: number; appointmentsCount: number } {
   const db = getDatabase();

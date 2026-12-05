@@ -496,6 +496,23 @@ describe("OpenClaw Skill Manifest, System Prompt & End-to-End Integration", () =
     assert.equal(intervalRes.statusCode, 400);
     assert.equal(intervalRes.error?.error, "ERR_INVALID_SLOT_INTERVAL");
 
+    const pastAvailRes = await executeOpenClawTool(
+      "apexbook_check_availability",
+      {
+        date: yesterday,
+        serviceId: "srv-01",
+        specialistId: "stf-01"
+      },
+      baseUrl
+    );
+    assert.equal(pastAvailRes.statusCode, 200);
+    const pastAvail = pastAvailRes.data as AvailabilityResponse;
+    assert.equal(
+      pastAvail.slots.every((s) => !s.available && s.availableSpecialistIds.length === 0),
+      true,
+      "OpenClaw availability check on a past date must mark all slots unavailable"
+    );
+
     const pastDateRes = await executeOpenClawTool(
       "apexbook_create_booking",
       {
@@ -508,7 +525,7 @@ describe("OpenClaw Skill Manifest, System Prompt & End-to-End Integration", () =
       },
       baseUrl
     );
-    assert.equal(pastDateRes.statusCode, 422);
+    assert.equal(pastDateRes.statusCode, 400);
     assert.equal(pastDateRes.error?.error, "ERR_PAST_DATE");
 
     // Pre-flight validation must enforce additionalProperties: false on all tools
