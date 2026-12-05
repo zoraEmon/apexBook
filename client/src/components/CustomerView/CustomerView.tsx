@@ -126,14 +126,23 @@ export function CustomerView({
     }
   }, [loadAvailability, syncVersion, confirmedAppointment]);
 
-  // Periodically refresh today's slot grid every 30s so slots crossing Manila minute boundaries disable live
+  // Re-evaluate Asia/Manila clock every 30s so today's elapsed slots disable live and midnight rollovers restart refreshes
   useEffect(() => {
-    if (confirmedAppointment || selectedDate !== getManilaDateString(0)) {
+    if (confirmedAppointment) {
       return;
     }
 
+    let previousManilaToday = getManilaDateString(0);
+
     const timer = window.setInterval(() => {
-      void loadAvailability();
+      const currentManilaToday = getManilaDateString(0);
+      const dateRolledOver = currentManilaToday !== previousManilaToday;
+      previousManilaToday = currentManilaToday;
+
+      // Refresh every 30s when viewing Manila today, or once immediately when midnight flips a selected date to today/past
+      if (selectedDate === currentManilaToday || dateRolledOver) {
+        void loadAvailability();
+      }
     }, 30_000);
 
     return () => {
