@@ -191,6 +191,9 @@ services:
       - TIMEZONE=Asia/Manila
       - DATABASE_PATH=/app/server/data/apexbook.db
       - CLIENT_ORIGIN=http://localhost:5173
+      # Server-only secret required for ADMIN_DASHBOARD status transitions & /api/admin/session.
+      # Never pass this value to the client container or any VITE_* build variable.
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY must be set in your environment or .env file}
     volumes:
       # PERSISTENCE: Maps host directory to container data directory
       # This ensures appointments survive even if container is destroyed
@@ -227,34 +230,42 @@ networks:
 
 Once you enter the configuration files:
 
-1. **Build the container images:**
+1. **Provision the server-only `ADMIN_API_KEY` in a root `.env` file:**
+   ```bash
+   cp .env.example .env
+   # Generate a strong random secret and paste it into .env as ADMIN_API_KEY=<value>
+   openssl rand -hex 32
+   ```
+   *`docker-compose.yml` requires `ADMIN_API_KEY` to be explicitly provisioned (fail-closed) and passes it only to the `server` container—never to `client`.*
+
+2. **Build the container images:**
    ```bash
    docker compose build
    ```
    *Watch how Stage 1 compiles `better-sqlite3` and compiles TypeScript, then Stage 2 packages the runtime.*
 
-2. **Start the containers in the background:**
+3. **Start the containers in the background:**
    ```bash
    docker compose up -d
    ```
 
-3. **Check container status & health:**
+4. **Check container status & health:**
    ```bash
    docker compose ps
    ```
 
-4. **Stream logs in real-time:**
+5. **Stream logs in real-time:**
    ```bash
    docker compose logs -f
    ```
 
-5. **Verify Healthcheck:**
+6. **Verify Healthcheck:**
    ```bash
    curl http://localhost:3001/api/health
    ```
    *Expected response:* `{"status":"ok","timezone":"Asia/Manila","timestamp":"..."}`
 
-6. **Stop containers without losing data:**
+7. **Stop containers without losing data:**
    ```bash
    docker compose down
    ```
