@@ -467,6 +467,13 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
     assert.equal(badLookup.status, 422);
     assert.equal(badLookup.body.error, "VALIDATION_FAILED");
 
+    // Duplicate `?phone=` query params (array in Express) must be rejected with 422 rather than bypassing verification
+    const duplicatePhoneLookup = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}?phone=09170000000&phone=09170000000`
+    );
+    assert.equal(duplicatePhoneLookup.status, 422);
+    assert.equal(duplicatePhoneLookup.body.error, "VALIDATION_FAILED");
+
     // 4. PATCH rejects malformed customerPhone with 422 VALIDATION_FAILED (even if status is also invalid)
     const badPatchPhone = await apiRequest<ApiErrorResponse>(
       `/api/appointments/${ref}/status`,

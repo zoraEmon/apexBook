@@ -122,17 +122,26 @@ appointmentsRouter.post("/", async (req, res) => {
 appointmentsRouter.get("/:referenceCode", (req, res) => {
   try {
     const normalizedRef = req.params.referenceCode.trim().toUpperCase();
-    const phoneParam =
-      typeof req.query.phone === "string"
-        ? normalizePhilippinePhone(req.query.phone)
-        : undefined;
+    const rawPhoneQuery = req.query.phone;
+    let phoneParam: string | undefined;
 
-    // Validate normalized PH mobile format when `?phone=` is provided (SRS §5.2)
-    if (phoneParam !== undefined && !PH_PHONE_REGEX.test(phoneParam)) {
-      return res.status(422).json({
-        error: "VALIDATION_FAILED",
-        message: "Phone must be a valid 11-digit Philippine mobile (09XXXXXXXXX)."
-      });
+    if (rawPhoneQuery !== undefined) {
+      // Reject duplicate or non-string `?phone=` query params to prevent HTTP parameter pollution bypass
+      if (typeof rawPhoneQuery !== "string") {
+        return res.status(422).json({
+          error: "VALIDATION_FAILED",
+          message: "Phone must be a single valid 11-digit Philippine mobile (09XXXXXXXXX)."
+        });
+      }
+
+      phoneParam = normalizePhilippinePhone(rawPhoneQuery);
+      // Validate normalized PH mobile format when `?phone=` is provided (SRS §5.2)
+      if (!PH_PHONE_REGEX.test(phoneParam)) {
+        return res.status(422).json({
+          error: "VALIDATION_FAILED",
+          message: "Phone must be a valid 11-digit Philippine mobile (09XXXXXXXXX)."
+        });
+      }
     }
 
     const db = getDatabase();
