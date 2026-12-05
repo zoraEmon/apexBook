@@ -172,7 +172,18 @@ appointmentsRouter.patch("/:referenceCode/status", async (req, res) => {
     const parseResult = updateStatusSchema.safeParse(req.body);
 
     if (!parseResult.success) {
-      // Distinguish invalid status enum (400) from malformed optional customerPhone (422)
+      // Check phone validation errors first so malformed customerPhone always returns 422 VALIDATION_FAILED
+      const hasPhoneError = parseResult.error.issues.some(
+        (issue) => issue.path[0] === "customerPhone"
+      );
+      if (hasPhoneError) {
+        return res.status(422).json({
+          error: "VALIDATION_FAILED",
+          message: "Phone must be a valid 11-digit Philippine mobile (09XXXXXXXXX).",
+          details: parseResult.error.format()
+        });
+      }
+
       const hasStatusError = parseResult.error.issues.some((issue) => issue.path[0] === "status");
       if (hasStatusError) {
         return res.status(400).json({

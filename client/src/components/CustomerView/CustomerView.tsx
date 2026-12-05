@@ -17,7 +17,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Search } from "lucide-react";
 import type { Appointment, ServiceItem, Specialist, TimeSlot } from "@apexbook/shared";
 import { ApiError, createAppointment, fetchAvailability } from "../../api/client";
-import { formatTime12h, getManilaDateString } from "../../utils/format";
+import { formatTime12h, getManilaDateString, isPastManilaSlot } from "../../utils/format";
 import { ServiceCatalog } from "./ServiceCatalog";
 import { SlotPicker } from "./SlotPicker";
 import { BookingForm } from "./BookingForm";
@@ -95,15 +95,18 @@ export function CustomerView({
       );
       setSlots(response.slots);
 
-      // If the customer's currently highlighted slot was just taken, notify and clear it
+      // If the customer's currently highlighted slot became unavailable, explain why accurately and clear it
       setSelectedStartTime((currentStart) => {
         if (!currentStart) {
           return null;
         }
         const match = response.slots.find((s) => s.startTime === currentStart);
         if (!match || !match.available) {
+          const elapsed = isPastManilaSlot(selectedDate, currentStart);
           setLiveSlotNotice(
-            `The ${formatTime12h(currentStart)} slot was just booked on another channel. Please select another available time below.`
+            elapsed
+              ? `The ${formatTime12h(currentStart)} slot has already passed in Asia/Manila. Please select a future available time below.`
+              : `The ${formatTime12h(currentStart)} slot was just booked on another channel. Please select another available time below.`
           );
           return null;
         }
@@ -122,6 +125,30 @@ export function CustomerView({
       void loadAvailability();
     }
   }, [loadAvailability, syncVersion, confirmedAppointment]);
+
+  // Re-evaluate Asia/Manila clock every 30s so today's elapsed slots disable live and midnight rollovers restart refreshes
+  useEffect(() => {
+    if (confirmedAppointment) {
+      return;
+    }
+
+    let previousManilaToday = getManilaDateString(0);
+
+    const timer = window.setInterval(() => {
+      const currentManilaToday = getManilaDateString(0);
+      const dateRolledOver = currentManilaToday !== previousManilaToday;
+      previousManilaToday = currentManilaToday;
+
+      // Refresh every 30s when viewing Manila today, or once immediately when midnight flips a selected date to today/past
+      if (selectedDate === currentManilaToday || dateRolledOver) {
+        void loadAvailability();
+      }
+    }, 30_000);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [confirmedAppointment, selectedDate, loadAvailability]);
 
   /** Handles service selection and resets specialist to "ANY" if previously chosen specialist is ineligible. */
   const handleSelectService = (serviceId: string): void => {
@@ -170,6 +197,10 @@ export function CustomerView({
         setSubmitError(err.message);
         if (err.statusCode === 409 && err.suggestedSlots) {
           setSuggestedSlots(err.suggestedSlots);
+          void loadAvailability();
+        } else if (err.error === "ERR_PAST_TIME" || err.error === "ERR_PAST_DATE") {
+          // Clear the expired slot highlight and refresh availability so elapsed slots disable immediately
+          setSelectedStartTime(null);
           void loadAvailability();
         }
       } else {
