@@ -9,6 +9,7 @@
  */
 
 import {
+  APEXBOOK_ADMIN_KEY_HEADER,
   APEXBOOK_SOURCE_HEADER,
   type ApiErrorResponse,
   type Appointment,
@@ -19,6 +20,17 @@ import {
   type DemoResetResponse,
   type StatusUpdateSource
 } from "@apexbook/shared";
+
+/**
+ * Admin API key sent exclusively on `ADMIN_DASHBOARD` status transition requests.
+ * Uses `VITE_ADMIN_API_KEY` when configured, falling back to the local development key
+ * only in Vite dev mode (`import.meta.env?.DEV`) so production builds and non-Vite
+ * test runtimes fail closed without throwing when `import.meta.env` is absent.
+ */
+const viteEnv = import.meta.env as ImportMetaEnv | undefined;
+const ADMIN_API_KEY: string =
+  viteEnv?.VITE_ADMIN_API_KEY ??
+  (viteEnv?.DEV ? "apexbook-dev-admin-key" : "");
 
 /**
  * Typed error class thrown when any ApexBook API endpoint returns a non-2xx HTTP response.
@@ -177,9 +189,20 @@ export function updateAppointmentStatus(
   options?: { customerPhone?: string; source?: StatusUpdateSource }
 ): Promise<Appointment> {
   const encodedRef = encodeURIComponent(referenceCode.trim().toUpperCase());
+  const headers: Record<string, string> = {};
+
+  if (options?.source) {
+    headers[APEXBOOK_SOURCE_HEADER] = options.source;
+  }
+
+  // Attach the admin credential header exclusively for Admin Dashboard mutations (never for customer/bot)
+  if (options?.source === "ADMIN_DASHBOARD" && ADMIN_API_KEY) {
+    headers[APEXBOOK_ADMIN_KEY_HEADER] = ADMIN_API_KEY;
+  }
+
   return requestJson<Appointment>(`/api/appointments/${encodedRef}/status`, {
     method: "PATCH",
-    headers: options?.source ? { [APEXBOOK_SOURCE_HEADER]: options.source } : undefined,
+    headers: Object.keys(headers).length > 0 ? headers : undefined,
     body: JSON.stringify({
       status,
       ...(options?.customerPhone ? { customerPhone: options.customerPhone } : {}),

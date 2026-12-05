@@ -20,6 +20,8 @@ import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import {
+  APEXBOOK_ADMIN_KEY_HEADER,
+  APEXBOOK_SOURCE_HEADER,
   getManilaNow,
   isPastManilaDate,
   timeToMinutes,
@@ -34,8 +36,15 @@ const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "apexbook-test-"));
 process.env.DATABASE_PATH = path.join(tempDir, "test.db");
 
 import { createApp } from "../index.js";
+import { DEFAULT_DEV_ADMIN_API_KEY } from "../config.js";
 import { closeDatabase } from "../db/database.js";
 import { getManilaDateString } from "../db/seeder.js";
+
+/** Reusable server-verified admin headers for authenticated Admin Dashboard test requests. */
+const ADMIN_AUTH_HEADERS: Record<string, string> = {
+  [APEXBOOK_ADMIN_KEY_HEADER]: DEFAULT_DEV_ADMIN_API_KEY,
+  [APEXBOOK_SOURCE_HEADER]: "ADMIN_DASHBOARD"
+};
 
 /** Active ephemeral HTTP test server instance. */
 let server: http.Server;
@@ -549,6 +558,136 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
     assert.equal(spoofedSourceRes.status, 403);
     assert.equal(spoofedSourceRes.body.error, "FORBIDDEN");
 
+    // 6b. Unauthenticated callers cannot escalate by controlling `source: "ADMIN_DASHBOARD"` (401)
+    const unauthAdminBody = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          status: "Completed",
+          source: "ADMIN_DASHBOARD"
+        })
+      }
+    );
+    assert.equal(unauthAdminBody.status, 401);
+    assert.equal(unauthAdminBody.body.error, "UNAUTHORIZED");
+
+    const unauthAdminHeader = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: { [APEXBOOK_SOURCE_HEADER]: "ADMIN_DASHBOARD" },
+        body: JSON.stringify({
+          status: "Completed",
+          source: "ADMIN_DASHBOARD"
+        })
+      }
+    );
+    assert.equal(unauthAdminHeader.status, 401);
+    assert.equal(unauthAdminHeader.body.error, "UNAUTHORIZED");
+
+    // Invalid X-ApexBook-Admin-Key is rejected with 401 UNAUTHORIZED even when source is omitted
+    const wrongAdminKeyRes = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: { [APEXBOOK_ADMIN_KEY_HEADER]: "wrong-admin-key" },
+        body: JSON.stringify({
+          status: "Completed"
+        })
+      }
+    );
+    assert.equal(wrongAdminKeyRes.status, 401);
+    assert.equal(wrongAdminKeyRes.body.error, "UNAUTHORIZED");
+
+    // 6c. Unauthenticated callers omitting `source` fail closed to restricted non-admin (403)
+    const omittedSourceCompleted = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          status: "Completed"
+        })
+      }
+    );
+    assert.equal(omittedSourceCompleted.status, 403);
+    assert.equal(omittedSourceCompleted.body.error, "FORBIDDEN");
+
+    const omittedSourceCancelNoPhone = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          status: "Cancelled"
+        })
+      }
+    );
+    assert.equal(omittedSourceCancelNoPhone.status, 403);
+    assert.equal(omittedSourceCancelNoPhone.body.error, "FORBIDDEN");
+
+    // 6d. Production fail-closed check: when NODE_ENV=production and ADMIN_API_KEY is unset,
+    //     even the dev fallback key must be rejected with 401 UNAUTHORIZED
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevAdminKey = process.env.ADMIN_API_KEY;
+    try {
+      process.env.NODE_ENV = "production";
+      delete process.env.ADMIN_API_KEY;
+      const prodFailClosedRes = await apiRequest<ApiErrorResponse>(
+        `/api/appointments/${ref}/status`,
+        {
+          method: "PATCH",
+          headers: ADMIN_AUTH_HEADERS,
+          body: JSON.stringify({
+            status: "Completed",
+            source: "ADMIN_DASHBOARD"
+          })
+        }
+      );
+      assert.equal(prodFailClosedRes.status, 401);
+      assert.equal(prodFailClosedRes.body.error, "UNAUTHORIZED");
+    } finally {
+      if (prevNodeEnv === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = prevNodeEnv;
+      }
+      if (prevAdminKey === undefined) {
+        delete process.env.ADMIN_API_KEY;
+      } else {
+        process.env.ADMIN_API_KEY = prevAdminKey;
+      }
+    }
+
+    // 6e. Server-verified Admin Dashboard request succeeds on non-cancel transitions without customerPhone
+    const verifiedAdminComplete = await apiRequest<Appointment>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: ADMIN_AUTH_HEADERS,
+        body: JSON.stringify({
+          status: "Completed",
+          source: "ADMIN_DASHBOARD"
+        })
+      }
+    );
+    assert.equal(verifiedAdminComplete.status, 200);
+    assert.equal(verifiedAdminComplete.body.status, "Completed");
+
+    // Restore back to Confirmed via verified admin before running subsequent bot cancellation checks
+    const verifiedAdminRestore = await apiRequest<Appointment>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: ADMIN_AUTH_HEADERS,
+        body: JSON.stringify({
+          status: "Confirmed",
+          source: "ADMIN_DASHBOARD"
+        })
+      }
+    );
+    assert.equal(verifiedAdminRestore.status, 200);
+    assert.equal(verifiedAdminRestore.body.status, "Confirmed");
+
     // 7. Bot cannot transition to Completed via body source OR header-only (403)
     const forbiddenStatusBody = await apiRequest<ApiErrorResponse>(
       `/api/appointments/${ref}/status`,
@@ -668,7 +807,8 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
       `/api/appointments/${originalRef}/status`,
       {
         method: "PATCH",
-        body: JSON.stringify({ status: "Cancelled" })
+        headers: ADMIN_AUTH_HEADERS,
+        body: JSON.stringify({ status: "Cancelled", source: "ADMIN_DASHBOARD" })
       }
     );
     assert.equal(cancelFirst.status, 200);
@@ -677,7 +817,8 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
       `/api/appointments/${originalRef}/status`,
       {
         method: "PATCH",
-        body: JSON.stringify({ status: "Confirmed" })
+        headers: ADMIN_AUTH_HEADERS,
+        body: JSON.stringify({ status: "Confirmed", source: "ADMIN_DASHBOARD" })
       }
     );
     assert.equal(restoreFree.status, 200);
@@ -686,7 +827,8 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
     // 3. Cancel again and let another customer claim the released 14:00 slot
     await apiRequest<Appointment>(`/api/appointments/${originalRef}/status`, {
       method: "PATCH",
-      body: JSON.stringify({ status: "Cancelled" })
+      headers: ADMIN_AUTH_HEADERS,
+      body: JSON.stringify({ status: "Cancelled", source: "ADMIN_DASHBOARD" })
     });
 
     const replacementBooking = await apiRequest<Appointment>("/api/appointments", {
@@ -708,7 +850,8 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
       `/api/appointments/${originalRef}/status`,
       {
         method: "PATCH",
-        body: JSON.stringify({ status: "Confirmed" })
+        headers: ADMIN_AUTH_HEADERS,
+        body: JSON.stringify({ status: "Confirmed", source: "ADMIN_DASHBOARD" })
       }
     );
     assert.equal(restoreCollision.status, 409);
@@ -718,7 +861,8 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
       `/api/appointments/${originalRef}/status`,
       {
         method: "PATCH",
-        body: JSON.stringify({ status: "Completed" })
+        headers: ADMIN_AUTH_HEADERS,
+        body: JSON.stringify({ status: "Completed", source: "ADMIN_DASHBOARD" })
       }
     );
     assert.equal(completeCollision.status, 409);

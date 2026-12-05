@@ -202,6 +202,12 @@ export type BookingSource = "WEB_PORTAL" | "OPENCLAW_BOT";
 /** Canonical HTTP header carrying the originating caller channel for status mutations (SRS §4.5). */
 export const APEXBOOK_SOURCE_HEADER = "x-apexbook-source";
 
+/**
+ * Canonical HTTP header carrying the server-verified admin API key required for
+ * privileged `ADMIN_DASHBOARD` status transitions (SRS §4.5).
+ */
+export const APEXBOOK_ADMIN_KEY_HEADER = "x-apexbook-admin-key";
+
 /** Allowed caller channels for appointment status transitions (`PATCH /api/appointments/:ref/status`). */
 export const STATUS_UPDATE_SOURCES = ["ADMIN_DASHBOARD", "WEB_PORTAL", "OPENCLAW_BOT"] as const;
 
@@ -316,6 +322,7 @@ export type ApiErrorCode =
   | "SERVICE_NOT_FOUND"
   | "INVALID_STATUS"
   | "NOT_FOUND"
+  | "UNAUTHORIZED"
   | "FORBIDDEN"
   | "RESET_FAILED"
   | "INTERNAL_ERROR";
@@ -350,9 +357,9 @@ export interface ConflictErrorResponse extends ApiErrorResponse {
 export interface UpdateStatusRequest {
   /** Target lifecycle status to apply. */
   status: BookingStatus;
-  /** Customer mobile number; mandatory when source is OPENCLAW_BOT or WEB_PORTAL self-service. */
+  /** Customer mobile number; mandatory for non-admin (WEB_PORTAL / OPENCLAW_BOT / unauthenticated) cancellations. */
   customerPhone?: string;
-  /** Originating caller channel used to derive status transition permissions (SRS §4.5). */
+  /** Originating caller channel metadata; `ADMIN_DASHBOARD` requires a verified `X-ApexBook-Admin-Key` header (SRS §4.5). */
   source?: StatusUpdateSource;
 }
 

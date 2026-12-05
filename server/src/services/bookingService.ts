@@ -342,14 +342,15 @@ export class BookingService {
   /**
    * Atomically updates an appointment's lifecycle status and broadcasts `BOOKING_UPDATED`.
    *
-   * Admin Dashboard requests (`source = "ADMIN_DASHBOARD"`) may transition freely across all statuses.
-   * Requests originating from non-admin channels (`"OPENCLAW_BOT"` or `"WEB_PORTAL"` self-service)
-   * are restricted strictly to `Cancelled` and must match the stored `customerPhone` (SRS §4.5).
+   * Server-verified Admin Dashboard requests (`source = "ADMIN_DASHBOARD"`) may transition freely
+   * across all statuses. Requests originating from non-admin or unauthenticated channels
+   * (`"OPENCLAW_BOT"` or `"WEB_PORTAL"` self-service — the fail-closed default) are restricted
+   * strictly to `Cancelled` and must match the stored `customerPhone` (SRS §4.5).
    *
    * @param {string} referenceCode - Public booking reference code (case-insensitive, e.g., "APX-204").
    * @param {BookingStatus} newStatus - Target status ('Confirmed' | 'Completed' | 'No-Show' | 'Cancelled').
    * @param {string} [customerPhone] - 11-digit PH mobile number required for non-admin channels.
-   * @param {StatusUpdateSource} [source="ADMIN_DASHBOARD"] - Verified caller channel derived from request source/header.
+   * @param {StatusUpdateSource} [source="WEB_PORTAL"] - Verified caller channel (defaults fail-closed to non-admin).
    * @returns {Promise<Appointment>} Updated Appointment record.
    * @throws {BookingServiceError} 404 if booking not found, 403 if channel permission/phone verification fails,
    *   or 409 if reactivating an inactive booking collides with an occupied slot.
@@ -358,7 +359,7 @@ export class BookingService {
     referenceCode: string,
     newStatus: BookingStatus,
     customerPhone?: string,
-    source: StatusUpdateSource = "ADMIN_DASHBOARD"
+    source: StatusUpdateSource = "WEB_PORTAL"
   ): Promise<Appointment> {
     return await bookingMutex.runExclusive(async () => {
       const db = getDatabase();

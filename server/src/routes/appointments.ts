@@ -9,8 +9,10 @@
  * Phone Format: 09XXXXXXXXX (11-digit PH mobile)
  */
 
+import { timingSafeEqual } from "node:crypto";
 import { Router } from "express";
 import { z } from "zod";
+import { getAdminApiKey } from "../config.js";
 import { getDatabase } from "../db/database.js";
 import {
   BookingService,
@@ -19,6 +21,7 @@ import {
   mapAppointmentRow
 } from "../services/bookingService.js";
 import {
+  APEXBOOK_ADMIN_KEY_HEADER,
   APEXBOOK_SOURCE_HEADER,
   Appointment,
   BookingStatus,
@@ -30,6 +33,34 @@ import {
 
 /** Express router mounted at `/api/appointments`. */
 export const appointmentsRouter = Router();
+
+/**
+ * Verifies the `X-ApexBook-Admin-Key` request header against the server's configured
+ * `ADMIN_API_KEY` using constant-time byte comparison (`crypto.timingSafeEqual`).
+ *
+ * Fails closed whenever:
+ * - No admin API key is configured on the server (e.g., production without `ADMIN_API_KEY`).
+ * - The header is missing, empty, or duplicated (array in Express).
+ * - Byte lengths differ or the secret does not match.
+ *
+ * @param {string | string[] | undefined} rawAdminKeyHeader - Raw header value from Express `req.headers`.
+ * @returns {boolean} True if and only if the request presents a valid server-configured admin key.
+ */
+function isVerifiedAdminRequest(rawAdminKeyHeader: string | string[] | undefined): boolean {
+  const expectedKey = getAdminApiKey();
+  if (!expectedKey || typeof rawAdminKeyHeader !== "string") {
+    return false;
+  }
+
+  const providedBuffer = Buffer.from(rawAdminKeyHeader.trim(), "utf8");
+  const expectedBuffer = Buffer.from(expectedKey, "utf8");
+
+  if (providedBuffer.length !== expectedBuffer.length) {
+    return false;
+  }
+
+  return timingSafeEqual(providedBuffer, expectedBuffer);
+}
 
 /**
  * Reusable Zod schema normalizing spaces/hyphens from a Philippine mobile number before
@@ -264,7 +295,7 @@ appointmentsRouter.patch("/:referenceCode/status", async (req, res) => {
 
     const { status, customerPhone, source: bodySource } = parseResult.data;
 
-    // 3. Reject conflicting header vs body source to prevent privilege escalation spoofing
+    // 3. Reject conflicting header vs body source to prevent channel spoofing
     if (headerSource !== undefined && bodySource !== undefined && headerSource !== bodySource) {
       return res.status(403).json({
         error: "FORBIDDEN",
@@ -272,8 +303,33 @@ appointmentsRouter.patch("/:referenceCode/status", async (req, res) => {
       });
     }
 
-    // 4. Derive effective caller channel (header takes precedence when present, defaulting to ADMIN_DASHBOARD)
-    const effectiveSource: StatusUpdateSource = headerSource ?? bodySource ?? "ADMIN_DASHBOARD";
+    // 4. Verify server-side admin credentials; unauthenticated callers can never escalate
+    //    to ADMIN_DASHBOARD by supplying `source: "ADMIN_DASHBOARD"` or omitting `source` (SRS §4.5).
+    const rawAdminKeyHeader = req.headers[APEXBOOK_ADMIN_KEY_HEADER];
+    const isAdminAuthenticated = isVerifiedAdminRequest(rawAdminKeyHeader);
+
+    // Reject requests that supply an invalid/duplicated admin key header rather than silently downgrading
+    if (rawAdminKeyHeader !== undefined && !isAdminAuthenticated) {
+      return res.status(401).json({
+        error: "UNAUTHORIZED",
+        message: "Invalid admin credentials."
+      });
+    }
+
+    const claimedSource: StatusUpdateSource | undefined = headerSource ?? bodySource;
+
+    // Explicitly claiming ADMIN_DASHBOARD without valid server-side admin credentials is rejected
+    if (claimedSource === "ADMIN_DASHBOARD" && !isAdminAuthenticated) {
+      return res.status(401).json({
+        error: "UNAUTHORIZED",
+        message: "Admin credentials are required for ADMIN_DASHBOARD status transitions."
+      });
+    }
+
+    // Fail closed when `source` is omitted: only server-verified admin requests resolve to
+    // ADMIN_DASHBOARD; unauthenticated callers default to restricted WEB_PORTAL self-service.
+    const effectiveSource: StatusUpdateSource =
+      claimedSource ?? (isAdminAuthenticated ? "ADMIN_DASHBOARD" : "WEB_PORTAL");
 
     const updated = await BookingService.updateStatus(
       normalizedRef,
