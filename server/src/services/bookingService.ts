@@ -30,7 +30,8 @@ import {
   Appointment,
   BookingSource,
   BookingStatus,
-  CreateAppointmentRequest
+  CreateAppointmentRequest,
+  normalizePhilippinePhone
 } from "@apexbook/shared";
 import { CONFIG } from "../config.js";
 
@@ -293,7 +294,7 @@ export class BookingService {
           startTime: payload.startTime,
           endTime: minutesToTime(endMinutes),
           customerName: payload.customerName.trim(),
-          customerPhone: payload.customerPhone.trim(),
+          customerPhone: normalizePhilippinePhone(payload.customerPhone),
           notes: payload.notes?.trim() || undefined,
           status: "Confirmed",
           source: payload.source,
@@ -383,7 +384,7 @@ export class BookingService {
               "Bot assistant may only perform cancellation transitions."
             );
           }
-          const sanitizedPhone = customerPhone ? customerPhone.replace(/[\s-]/g, "").trim() : "";
+          const sanitizedPhone = customerPhone ? normalizePhilippinePhone(customerPhone) : "";
           if (!sanitizedPhone || row.customer_phone !== sanitizedPhone) {
             throw new BookingServiceError(
               403,

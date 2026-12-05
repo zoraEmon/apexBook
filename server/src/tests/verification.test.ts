@@ -415,7 +415,7 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
       assert.equal(res.body.error, "VALIDATION_FAILED");
     }
 
-    // 2. Formatted PH phone with hyphens is sanitized to 11 digits
+    // 2. Formatted PH phones with hyphens and spaces are normalized to 11 digits on POST
     const cleanPhoneRes = await apiRequest<Appointment>("/api/appointments", {
       method: "POST",
       body: JSON.stringify({
@@ -431,9 +431,79 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
     assert.equal(cleanPhoneRes.status, 201);
     assert.equal(cleanPhoneRes.body.customerPhone, "09175558899");
 
+    const spacedPhoneRes = await apiRequest<Appointment>("/api/appointments", {
+      method: "POST",
+      body: JSON.stringify({
+        serviceId: "srv-01",
+        specialistId: "stf-03",
+        date: tomorrow,
+        startTime: "14:30",
+        customerName: "Spaced Phone User",
+        customerPhone: " 0918 222 3344 ",
+        source: "WEB_PORTAL"
+      })
+    });
+    assert.equal(spacedPhoneRes.status, 201);
+    assert.equal(spacedPhoneRes.body.customerPhone, "09182223344");
+
     const ref = cleanPhoneRes.body.referenceCode;
 
-    // 3. Bot cannot transition to Completed (403)
+    // 3. Lookup GET /api/appointments/:ref normalizes hyphenated/spaced phone and rejects malformed phone (422)
+    const hyphenLookup = await apiRequest<Appointment>(
+      `/api/appointments/${ref}?phone=${encodeURIComponent("0917-555-8899")}`
+    );
+    assert.equal(hyphenLookup.status, 200);
+    assert.equal(hyphenLookup.body.referenceCode, ref);
+
+    const spacedLookup = await apiRequest<Appointment>(
+      `/api/appointments/${ref}?phone=${encodeURIComponent("0917 555 8899")}`
+    );
+    assert.equal(spacedLookup.status, 200);
+    assert.equal(spacedLookup.body.referenceCode, ref);
+
+    const badLookup = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}?phone=12345`
+    );
+    assert.equal(badLookup.status, 422);
+    assert.equal(badLookup.body.error, "VALIDATION_FAILED");
+
+    // Duplicate `?phone=` query params (array in Express) must be rejected with 422 rather than bypassing verification
+    const duplicatePhoneLookup = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}?phone=09170000000&phone=09170000000`
+    );
+    assert.equal(duplicatePhoneLookup.status, 422);
+    assert.equal(duplicatePhoneLookup.body.error, "VALIDATION_FAILED");
+
+    // 4. PATCH rejects malformed customerPhone with 422 VALIDATION_FAILED (even if status is also invalid)
+    const badPatchPhone = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          status: "Cancelled",
+          customerPhone: "12345",
+          isBotRequest: true
+        })
+      }
+    );
+    assert.equal(badPatchPhone.status, 422);
+    assert.equal(badPatchPhone.body.error, "VALIDATION_FAILED");
+
+    const badPatchPhoneAndStatus = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          status: "NotAStatus",
+          customerPhone: "12345",
+          isBotRequest: true
+        })
+      }
+    );
+    assert.equal(badPatchPhoneAndStatus.status, 422);
+    assert.equal(badPatchPhoneAndStatus.body.error, "VALIDATION_FAILED");
+
+    // 5. Bot cannot transition to Completed (403)
     const forbiddenStatus = await apiRequest<ApiErrorResponse>(
       `/api/appointments/${ref}/status`,
       {
@@ -447,7 +517,7 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
     );
     assert.equal(forbiddenStatus.status, 403);
 
-    // 4. Bot cannot cancel with mismatched phone (403)
+    // 6. Bot cannot cancel with mismatched phone (403)
     const wrongPhoneCancel = await apiRequest<ApiErrorResponse>(
       `/api/appointments/${ref}/status`,
       {
@@ -461,14 +531,14 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
     );
     assert.equal(wrongPhoneCancel.status, 403);
 
-    // 5. Case-insensitive reference code cancellation with matching phone succeeds (200)
+    // 7. Case-insensitive reference code cancellation with formatted phone (spaces & hyphens) succeeds (200)
     const validBotCancel = await apiRequest<Appointment>(
       `/api/appointments/${ref.toLowerCase()}/status`,
       {
         method: "PATCH",
         body: JSON.stringify({
           status: "Cancelled",
-          customerPhone: "09175558899",
+          customerPhone: " 0917 - 555 8899 ",
           isBotRequest: true
         })
       }

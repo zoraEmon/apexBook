@@ -9,6 +9,28 @@
  * Reference Code Standard: APX-XXX
  */
 
+/**
+ * Canonical regular expression validating a normalized 11-digit Philippine mobile number
+ * starting with `09` (`09XXXXXXXXX`) per SRS §5.2.
+ */
+export const PH_PHONE_REGEX = /^09\d{9}$/;
+
+/**
+ * Strips all whitespace and hyphens from a raw user-supplied Philippine mobile number
+ * before validating against `PH_PHONE_REGEX` (SRS §5.2).
+ *
+ * Examples:
+ * - `"0917-123-4567"` -> `"09171234567"`
+ * - `"0917 123 4567"` -> `"09171234567"`
+ * - `" 0917 - 123 4567 "` -> `"09171234567"`
+ *
+ * @param {string} rawPhone - User-entered phone string possibly containing spaces or hyphens.
+ * @returns {string} Compact normalized phone string with spaces and hyphens removed.
+ */
+export function normalizePhilippinePhone(rawPhone: string): string {
+  return rawPhone.replace(/[\s-]+/g, "").trim();
+}
+
 /** Fixed UTC offset for Asia/Manila (UTC+8, no Daylight Saving Time) in milliseconds. */
 const MANILA_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
 
