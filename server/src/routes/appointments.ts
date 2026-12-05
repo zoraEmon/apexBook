@@ -61,12 +61,16 @@ const createAppointmentSchema = z.object({
 /**
  * Zod validation schema for PATCH /api/appointments/:referenceCode/status request bodies.
  * Normalizes and validates `customerPhone` and optional `source` channel (SRS §4.5).
+ * Uses `.strict()` so removed/unknown fields (such as legacy `isBotRequest`) are rejected
+ * with 422 VALIDATION_FAILED rather than silently stripped and upgraded to admin privileges.
  */
-const updateStatusSchema = z.object({
-  status: z.enum(["Confirmed", "Completed", "No-Show", "Cancelled"]),
-  customerPhone: normalizedPhPhoneSchema.optional(),
-  source: z.enum(STATUS_UPDATE_SOURCES).optional()
-});
+const updateStatusSchema = z
+  .object({
+    status: z.enum(["Confirmed", "Completed", "No-Show", "Cancelled"]),
+    customerPhone: normalizedPhPhoneSchema.optional(),
+    source: z.enum(STATUS_UPDATE_SOURCES).optional()
+  })
+  .strict();
 
 /**
  * GET /api/appointments
@@ -226,6 +230,18 @@ appointmentsRouter.patch("/:referenceCode/status", async (req, res) => {
         return res.status(422).json({
           error: "VALIDATION_FAILED",
           message: "Invalid source value. Must be ADMIN_DASHBOARD, WEB_PORTAL, or OPENCLAW_BOT.",
+          details: parseResult.error.format()
+        });
+      }
+
+      const hasUnrecognizedKeys = parseResult.error.issues.some(
+        (issue) => issue.code === "unrecognized_keys"
+      );
+      if (hasUnrecognizedKeys) {
+        return res.status(422).json({
+          error: "VALIDATION_FAILED",
+          message:
+            "Unknown or deprecated fields in status update payload (use source / X-ApexBook-Source instead of isBotRequest).",
           details: parseResult.error.format()
         });
       }

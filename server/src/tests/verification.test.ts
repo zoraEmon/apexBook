@@ -506,7 +506,7 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
     assert.equal(badPatchPhoneAndStatus.status, 422);
     assert.equal(badPatchPhoneAndStatus.body.error, "VALIDATION_FAILED");
 
-    // 5. Invalid X-ApexBook-Source header rejected with 422 VALIDATION_FAILED
+    // 5. Invalid X-ApexBook-Source header and deprecated isBotRequest field rejected with 422 VALIDATION_FAILED
     const invalidHeaderRes = await apiRequest<ApiErrorResponse>(
       `/api/appointments/${ref}/status`,
       {
@@ -520,6 +520,19 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
     );
     assert.equal(invalidHeaderRes.status, 422);
     assert.equal(invalidHeaderRes.body.error, "VALIDATION_FAILED");
+
+    const deprecatedFlagRes = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          status: "Completed",
+          isBotRequest: true
+        })
+      }
+    );
+    assert.equal(deprecatedFlagRes.status, 422);
+    assert.equal(deprecatedFlagRes.body.error, "VALIDATION_FAILED");
 
     // 6. Conflicting header (OPENCLAW_BOT) vs spoofed body (ADMIN_DASHBOARD) rejected with 403 FORBIDDEN
     const spoofedSourceRes = await apiRequest<ApiErrorResponse>(

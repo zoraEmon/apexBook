@@ -149,8 +149,14 @@ Returns the full list of `services` and `specialists`.
 Retrieves booking details for status checks. When queried via OpenClaw, requires `?phone=09XXXXXXXXX` verification.
 
 ### 4.5 `PATCH /api/appointments/:referenceCode/status`
-* **Request Payload:** `{ "status": "Completed" | "No-Show" | "Cancelled", "customerPhone"?: "09171234567" }`
-* **Business Rule:** Admin Dashboard requests may transition to any valid status freely. Requests originating from `OPENCLAW_BOT` may only set `status = "Cancelled"` and must match the stored `customerPhone`.
+* **Optional Header:** `X-ApexBook-Source: ADMIN_DASHBOARD | WEB_PORTAL | OPENCLAW_BOT`
+* **Request Payload (strict — unknown/deprecated fields such as `isBotRequest` are rejected with `422 VALIDATION_FAILED`):**
+  `{ "status": "Confirmed" | "Completed" | "No-Show" | "Cancelled", "customerPhone"?: "09171234567", "source"?: "ADMIN_DASHBOARD" | "WEB_PORTAL" | "OPENCLAW_BOT" }`
+* **Business Rules:**
+  * Caller permissions are derived from `X-ApexBook-Source` and/or `body.source` (defaulting to `ADMIN_DASHBOARD` when omitted).
+  * If both `X-ApexBook-Source` and `body.source` are supplied and disagree, the server rejects the request with HTTP `403 FORBIDDEN`.
+  * `ADMIN_DASHBOARD` requests may transition freely across all valid statuses (subject to `409 ERR_SLOT_TAKEN` reactivation conflict checks).
+  * Requests originating from `OPENCLAW_BOT` or `WEB_PORTAL` self-service may only set `status = "Cancelled"` and must match the stored `customerPhone` (`403 FORBIDDEN` otherwise).
 
 ### 4.6 `POST /api/demo/reset`
 Atomically clears the `appointments` table, re-seeds the 4 default services, 3 specialists, and 7 sample appointments distributed across `TODAY` and `TOMORROW`, and broadcasts `DEMO_RESET`.
