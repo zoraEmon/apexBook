@@ -5,10 +5,13 @@
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
+    "predev": "npm --prefix ../shared run build",
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
+    "preseed": "npm --prefix ../shared run build",
     "seed": "tsx src/db/seeder.ts",
+    "pretest": "npm --prefix ../shared run build",
     "test": "tsx --test src/tests/verification.test.ts"
   },
   "dependencies": {

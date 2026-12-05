@@ -171,9 +171,6 @@ export class BookingService {
     return await bookingMutex.runExclusive(async () => {
       const db = getDatabase();
 
-      // Capture a single Asia/Manila clock snapshot for the entire booking validation transaction
-      const now = new Date();
-
       // 1. Validate that the requested service exists in the catalog
       const serviceRow = db
         .prepare("SELECT id, duration_minutes FROM services WHERE id = ?")
@@ -221,25 +218,28 @@ export class BookingService {
         );
       }
 
-      // 4. Reject past calendar dates and elapsed start times on today's Asia/Manila date symmetrically with HTTP 400 (NFR-03)
-      if (isPastManilaDate(payload.date, now)) {
-        throw new BookingServiceError(
-          400,
-          "ERR_PAST_DATE",
-          `Cannot book an appointment on a past date (${payload.date}). Please select today or a future date.`
-        );
-      }
-
-      if (isPastManilaTimeOnToday(payload.date, payload.startTime, now)) {
-        throw new BookingServiceError(
-          400,
-          "ERR_PAST_TIME",
-          `Cannot book a past time slot (${payload.startTime}) on today's date (${payload.date} Asia/Manila). Please select a future time slot or another date.`
-        );
-      }
-
-      // 5. Execute availability re-check and INSERT atomically inside SQLite BEGIN IMMEDIATE transaction
+      // 4. Execute temporal checks, availability re-check, and INSERT atomically inside SQLite BEGIN IMMEDIATE
       const executeAtomicInsert = db.transaction((): Appointment => {
+        // Capture Asia/Manila clock at the write-lock boundary so NFR-03 never evaluates a stale minute
+        const now = new Date();
+
+        // Reject past calendar dates and elapsed start times on today's Manila date symmetrically with HTTP 400
+        if (isPastManilaDate(payload.date, now)) {
+          throw new BookingServiceError(
+            400,
+            "ERR_PAST_DATE",
+            `Cannot book an appointment on a past date (${payload.date}). Please select today or a future date.`
+          );
+        }
+
+        if (isPastManilaTimeOnToday(payload.date, payload.startTime, now)) {
+          throw new BookingServiceError(
+            400,
+            "ERR_PAST_TIME",
+            `Cannot book a past time slot (${payload.startTime}) on today's date (${payload.date} Asia/Manila). Please select a future time slot or another date.`
+          );
+        }
+
         const slots = getAvailableSlots(
           payload.date,
           payload.serviceId,
