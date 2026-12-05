@@ -199,6 +199,15 @@ export type BookingStatus = "Confirmed" | "Completed" | "No-Show" | "Cancelled";
 /** Channel attribution indicating whether a booking came from the Web Portal or OpenClaw AI Bot. */
 export type BookingSource = "WEB_PORTAL" | "OPENCLAW_BOT";
 
+/** Canonical HTTP header carrying the originating caller channel for status mutations (SRS §4.5). */
+export const APEXBOOK_SOURCE_HEADER = "x-apexbook-source";
+
+/** Allowed caller channels for appointment status transitions (`PATCH /api/appointments/:ref/status`). */
+export const STATUS_UPDATE_SOURCES = ["ADMIN_DASHBOARD", "WEB_PORTAL", "OPENCLAW_BOT"] as const;
+
+/** Caller channel union for appointment status transitions; non-admin channels are restricted to verified cancellations. */
+export type StatusUpdateSource = (typeof STATUS_UPDATE_SOURCES)[number];
+
 /**
  * Represents a persisted customer appointment in the unified schedule store.
  */
@@ -341,10 +350,10 @@ export interface ConflictErrorResponse extends ApiErrorResponse {
 export interface UpdateStatusRequest {
   /** Target lifecycle status to apply. */
   status: BookingStatus;
-  /** Customer mobile number; mandatory when isBotRequest is true. */
+  /** Customer mobile number; mandatory when source is OPENCLAW_BOT or WEB_PORTAL self-service. */
   customerPhone?: string;
-  /** True when initiated by OpenClaw or customer self-service cancellation (restricts to Cancelled + phone match). */
-  isBotRequest?: boolean;
+  /** Originating caller channel used to derive status transition permissions (SRS §4.5). */
+  source?: StatusUpdateSource;
 }
 
 /**

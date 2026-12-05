@@ -8,14 +8,16 @@
  * Architecture Role: Client Tier — Typed API Bridge.
  */
 
-import type {
-  ApiErrorResponse,
-  Appointment,
-  AvailabilityResponse,
-  BookingStatus,
-  CatalogResponse,
-  CreateAppointmentRequest,
-  DemoResetResponse
+import {
+  APEXBOOK_SOURCE_HEADER,
+  type ApiErrorResponse,
+  type Appointment,
+  type AvailabilityResponse,
+  type BookingStatus,
+  type CatalogResponse,
+  type CreateAppointmentRequest,
+  type DemoResetResponse,
+  type StatusUpdateSource
 } from "@apexbook/shared";
 
 /**
@@ -164,23 +166,24 @@ export function createAppointment(payload: CreateAppointmentRequest): Promise<Ap
  *
  * @param {string} referenceCode - Booking reference code (APX-XXX).
  * @param {BookingStatus} status - Target status ('Confirmed' | 'Completed' | 'No-Show' | 'Cancelled').
- * @param {object} [options] - Optional verification fields for bot/customer self-service cancellations.
- * @param {string} [options.customerPhone] - 11-digit PH mobile number.
- * @param {boolean} [options.isBotRequest] - True when restricted to phone-verified cancellation.
+ * @param {object} [options] - Optional caller channel and phone verification fields (SRS §4.5).
+ * @param {string} [options.customerPhone] - 11-digit PH mobile number (required for non-admin channels).
+ * @param {StatusUpdateSource} [options.source] - Originating channel ('ADMIN_DASHBOARD' | 'WEB_PORTAL' | 'OPENCLAW_BOT').
  * @returns {Promise<Appointment>} Updated Appointment record.
  */
 export function updateAppointmentStatus(
   referenceCode: string,
   status: BookingStatus,
-  options?: { customerPhone?: string; isBotRequest?: boolean }
+  options?: { customerPhone?: string; source?: StatusUpdateSource }
 ): Promise<Appointment> {
   const encodedRef = encodeURIComponent(referenceCode.trim().toUpperCase());
   return requestJson<Appointment>(`/api/appointments/${encodedRef}/status`, {
     method: "PATCH",
+    headers: options?.source ? { [APEXBOOK_SOURCE_HEADER]: options.source } : undefined,
     body: JSON.stringify({
       status,
       ...(options?.customerPhone ? { customerPhone: options.customerPhone } : {}),
-      ...(options?.isBotRequest !== undefined ? { isBotRequest: options.isBotRequest } : {})
+      ...(options?.source ? { source: options.source } : {})
     })
   });
 }

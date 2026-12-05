@@ -93,7 +93,7 @@
 - [x] **Task 4.1: OpenClaw Deterministic Tool Adapter (`openclaw/adapter.ts`)**
   - **User Story:** *As an* OpenClaw runtime integrator, *I want* a typed TypeScript tool adapter executing all 4 tools in `openclaw/skill.json` against the ApexBook REST API, *so that* conversational agents invoke real endpoints with structured `{ toolName, statusCode, ok, data, error }` results.
   - **Acceptance Criteria:**
-    - **Given** `executeOpenClawTool(toolName, args, baseUrl)`, **When** invoked for `apexbook_get_catalog`, `apexbook_check_availability`, `apexbook_create_booking`, or `apexbook_lookup_or_cancel`, **Then** it calls the corresponding REST route (setting `source: "OPENCLAW_BOT"` / `isBotRequest: true`) and returns a typed trace envelope.
+    - **Given** `executeOpenClawTool(toolName, args, baseUrl)`, **When** invoked for `apexbook_get_catalog`, `apexbook_check_availability`, `apexbook_create_booking`, or `apexbook_lookup_or_cancel`, **Then** it calls the corresponding REST route (setting `source: "OPENCLAW_BOT"` and `X-ApexBook-Source: OPENCLAW_BOT`) and returns a typed trace envelope.
 - [x] **Task 4.2: Client Formatting Utilities & Typed API Bridge (`client/src/utils/format.ts`, `client/src/api/client.ts`)**
   - **User Story:** *As a* frontend developer, *I want* `Asia/Manila` date/time utilities, `₱` currency formatters, PH mobile validation regex, and a typed API client with structured `ApiError` parsing, *so that* all views display consistent Philippine locale formatting and handle `409`/`422`/`400` errors gracefully.
   - **Acceptance Criteria:**

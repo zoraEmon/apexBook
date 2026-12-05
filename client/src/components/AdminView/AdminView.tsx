@@ -86,7 +86,7 @@ export function AdminView({
   ): Promise<void> => {
     setUpdatingRef(referenceCode);
     try {
-      await updateAppointmentStatus(referenceCode, status);
+      await updateAppointmentStatus(referenceCode, status, { source: "ADMIN_DASHBOARD" });
       await onRefreshAppointments();
       onNotify(
         status === "Cancelled"

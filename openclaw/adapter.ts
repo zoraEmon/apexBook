@@ -545,7 +545,7 @@ async function parseJsonSafely<T>(response: Response): Promise<T | ApiErrorRespo
  * Executes a single OpenClaw tool call against the live ApexBook Core REST API.
  *
  * Performs strict pre-flight argument validation matching `openclaw/skill.json`,
- * stamps `source: "OPENCLAW_BOT"` on bookings and `isBotRequest: true` on cancellations,
+ * stamps `source: "OPENCLAW_BOT"` (and `X-ApexBook-Source: OPENCLAW_BOT` on cancellations),
  * and returns a typed trace envelope without ever inventing booking confirmations.
  *
  * @param {OpenClawToolName} toolName - Registered tool identifier from `skill.json`.
@@ -649,14 +649,17 @@ export async function executeOpenClawTool(
             `${normalizedBase}/api/appointments/${encodedRef}?phone=${encodeURIComponent(cleanPhone)}`
           );
         } else {
-          // Enforce bot cancellation guardrails on the server via isBotRequest: true
+          // Identify OpenClaw channel via X-ApexBook-Source header and source body field (SRS §4.5)
           response = await fetch(`${normalizedBase}/api/appointments/${encodedRef}/status`, {
             method: "PATCH",
-            headers: { "Content-Type": "application/json" },
+            headers: {
+              "Content-Type": "application/json",
+              "X-ApexBook-Source": "OPENCLAW_BOT"
+            },
             body: JSON.stringify({
               status: "Cancelled",
               customerPhone: cleanPhone,
-              isBotRequest: true
+              source: "OPENCLAW_BOT"
             })
           });
         }

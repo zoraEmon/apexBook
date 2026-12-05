@@ -19,10 +19,13 @@ import {
   mapAppointmentRow
 } from "../services/bookingService.js";
 import {
+  APEXBOOK_SOURCE_HEADER,
   Appointment,
   BookingStatus,
   normalizePhilippinePhone,
-  PH_PHONE_REGEX
+  PH_PHONE_REGEX,
+  STATUS_UPDATE_SOURCES,
+  StatusUpdateSource
 } from "@apexbook/shared";
 
 /** Express router mounted at `/api/appointments`. */
@@ -57,12 +60,12 @@ const createAppointmentSchema = z.object({
 
 /**
  * Zod validation schema for PATCH /api/appointments/:referenceCode/status request bodies.
- * Normalizes and validates `customerPhone` when supplied for bot/self-service verification.
+ * Normalizes and validates `customerPhone` and optional `source` channel (SRS §4.5).
  */
 const updateStatusSchema = z.object({
   status: z.enum(["Confirmed", "Completed", "No-Show", "Cancelled"]),
   customerPhone: normalizedPhPhoneSchema.optional(),
-  isBotRequest: z.boolean().optional()
+  source: z.enum(STATUS_UPDATE_SOURCES).optional()
 });
 
 /**
@@ -174,10 +177,35 @@ appointmentsRouter.get("/:referenceCode", (req, res) => {
 /**
  * PATCH /api/appointments/:referenceCode/status
  * Transitions an appointment's lifecycle status and emits a real-time BOOKING_UPDATED SSE event.
+ * Derives caller permissions from the `X-ApexBook-Source` header and/or `source` body field (SRS §4.5).
  */
 appointmentsRouter.patch("/:referenceCode/status", async (req, res) => {
   try {
     const normalizedRef = req.params.referenceCode.trim().toUpperCase();
+
+    // 1. Parse and validate optional X-ApexBook-Source header (reject duplicate/unknown header values)
+    const rawSourceHeader = req.headers[APEXBOOK_SOURCE_HEADER];
+    let headerSource: StatusUpdateSource | undefined;
+
+    if (rawSourceHeader !== undefined) {
+      if (typeof rawSourceHeader !== "string") {
+        return res.status(422).json({
+          error: "VALIDATION_FAILED",
+          message: `Header ${APEXBOOK_SOURCE_HEADER} must be a single valid source value.`
+        });
+      }
+
+      const normalizedHeader = rawSourceHeader.trim().toUpperCase();
+      if (!(STATUS_UPDATE_SOURCES as readonly string[]).includes(normalizedHeader)) {
+        return res.status(422).json({
+          error: "VALIDATION_FAILED",
+          message: `Invalid ${APEXBOOK_SOURCE_HEADER} header. Must be ADMIN_DASHBOARD, WEB_PORTAL, or OPENCLAW_BOT.`
+        });
+      }
+      headerSource = normalizedHeader as StatusUpdateSource;
+    }
+
+    // 2. Validate request body (status, optional normalized customerPhone, optional source)
     const parseResult = updateStatusSchema.safeParse(req.body);
 
     if (!parseResult.success) {
@@ -189,6 +217,15 @@ appointmentsRouter.patch("/:referenceCode/status", async (req, res) => {
         return res.status(422).json({
           error: "VALIDATION_FAILED",
           message: "Phone must be a valid 11-digit Philippine mobile (09XXXXXXXXX).",
+          details: parseResult.error.format()
+        });
+      }
+
+      const hasSourceError = parseResult.error.issues.some((issue) => issue.path[0] === "source");
+      if (hasSourceError) {
+        return res.status(422).json({
+          error: "VALIDATION_FAILED",
+          message: "Invalid source value. Must be ADMIN_DASHBOARD, WEB_PORTAL, or OPENCLAW_BOT.",
           details: parseResult.error.format()
         });
       }
@@ -209,13 +246,24 @@ appointmentsRouter.patch("/:referenceCode/status", async (req, res) => {
       });
     }
 
-    const { status, customerPhone, isBotRequest } = parseResult.data;
+    const { status, customerPhone, source: bodySource } = parseResult.data;
+
+    // 3. Reject conflicting header vs body source to prevent privilege escalation spoofing
+    if (headerSource !== undefined && bodySource !== undefined && headerSource !== bodySource) {
+      return res.status(403).json({
+        error: "FORBIDDEN",
+        message: "Conflicting request source between header and body."
+      });
+    }
+
+    // 4. Derive effective caller channel (header takes precedence when present, defaulting to ADMIN_DASHBOARD)
+    const effectiveSource: StatusUpdateSource = headerSource ?? bodySource ?? "ADMIN_DASHBOARD";
 
     const updated = await BookingService.updateStatus(
       normalizedRef,
       status as BookingStatus,
       customerPhone,
-      Boolean(isBotRequest)
+      effectiveSource
     );
 
     return res.json(updated);

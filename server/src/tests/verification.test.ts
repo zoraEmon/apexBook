@@ -257,10 +257,11 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
         `/api/appointments/${bookingRes.body.referenceCode}/status`,
         {
           method: "PATCH",
+          headers: { "X-ApexBook-Source": "OPENCLAW_BOT" },
           body: JSON.stringify({
             status: "Cancelled",
             customerPhone: "09181112233",
-            isBotRequest: true
+            source: "OPENCLAW_BOT"
           })
         }
       );
@@ -479,10 +480,11 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
       `/api/appointments/${ref}/status`,
       {
         method: "PATCH",
+        headers: { "X-ApexBook-Source": "OPENCLAW_BOT" },
         body: JSON.stringify({
           status: "Cancelled",
           customerPhone: "12345",
-          isBotRequest: true
+          source: "OPENCLAW_BOT"
         })
       }
     );
@@ -493,53 +495,114 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
       `/api/appointments/${ref}/status`,
       {
         method: "PATCH",
+        headers: { "X-ApexBook-Source": "OPENCLAW_BOT" },
         body: JSON.stringify({
           status: "NotAStatus",
           customerPhone: "12345",
-          isBotRequest: true
+          source: "OPENCLAW_BOT"
         })
       }
     );
     assert.equal(badPatchPhoneAndStatus.status, 422);
     assert.equal(badPatchPhoneAndStatus.body.error, "VALIDATION_FAILED");
 
-    // 5. Bot cannot transition to Completed (403)
-    const forbiddenStatus = await apiRequest<ApiErrorResponse>(
+    // 5. Invalid X-ApexBook-Source header rejected with 422 VALIDATION_FAILED
+    const invalidHeaderRes = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: { "X-ApexBook-Source": "UNKNOWN_CHANNEL" },
+        body: JSON.stringify({
+          status: "Cancelled",
+          customerPhone: "09175558899"
+        })
+      }
+    );
+    assert.equal(invalidHeaderRes.status, 422);
+    assert.equal(invalidHeaderRes.body.error, "VALIDATION_FAILED");
+
+    // 6. Conflicting header (OPENCLAW_BOT) vs spoofed body (ADMIN_DASHBOARD) rejected with 403 FORBIDDEN
+    const spoofedSourceRes = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: { "X-ApexBook-Source": "OPENCLAW_BOT" },
+        body: JSON.stringify({
+          status: "Completed",
+          source: "ADMIN_DASHBOARD"
+        })
+      }
+    );
+    assert.equal(spoofedSourceRes.status, 403);
+    assert.equal(spoofedSourceRes.body.error, "FORBIDDEN");
+
+    // 7. Bot cannot transition to Completed via body source OR header-only (403)
+    const forbiddenStatusBody = await apiRequest<ApiErrorResponse>(
       `/api/appointments/${ref}/status`,
       {
         method: "PATCH",
         body: JSON.stringify({
           status: "Completed",
           customerPhone: "09175558899",
-          isBotRequest: true
+          source: "OPENCLAW_BOT"
         })
       }
     );
-    assert.equal(forbiddenStatus.status, 403);
+    assert.equal(forbiddenStatusBody.status, 403);
 
-    // 6. Bot cannot cancel with mismatched phone (403)
+    const forbiddenStatusHeader = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: { "X-ApexBook-Source": "OPENCLAW_BOT" },
+        body: JSON.stringify({
+          status: "Completed",
+          customerPhone: "09175558899"
+        })
+      }
+    );
+    assert.equal(forbiddenStatusHeader.status, 403);
+
+    // Web self-service channel is likewise restricted to Cancelled (403)
+    const forbiddenWebStatus = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: { "X-ApexBook-Source": "WEB_PORTAL" },
+        body: JSON.stringify({
+          status: "Completed",
+          customerPhone: "09175558899",
+          source: "WEB_PORTAL"
+        })
+      }
+    );
+    assert.equal(forbiddenWebStatus.status, 403);
+
+    // 8. Bot cannot cancel with mismatched phone (403)
     const wrongPhoneCancel = await apiRequest<ApiErrorResponse>(
       `/api/appointments/${ref}/status`,
       {
         method: "PATCH",
+        headers: { "X-ApexBook-Source": "OPENCLAW_BOT" },
         body: JSON.stringify({
           status: "Cancelled",
           customerPhone: "09170000000",
-          isBotRequest: true
+          source: "OPENCLAW_BOT"
         })
       }
     );
     assert.equal(wrongPhoneCancel.status, 403);
 
-    // 7. Case-insensitive reference code cancellation with formatted phone (spaces & hyphens) succeeds (200)
+    // 9. Case-insensitive reference code cancellation with formatted phone & OPENCLAW_BOT source succeeds (200)
     const validBotCancel = await apiRequest<Appointment>(
       `/api/appointments/${ref.toLowerCase()}/status`,
       {
         method: "PATCH",
+        headers: { "X-ApexBook-Source": "OPENCLAW_BOT" },
         body: JSON.stringify({
           status: "Cancelled",
           customerPhone: " 0917 - 555 8899 ",
-          isBotRequest: true
+          source: "OPENCLAW_BOT"
         })
       }
     );

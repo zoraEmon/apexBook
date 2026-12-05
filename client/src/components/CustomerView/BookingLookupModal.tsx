@@ -87,7 +87,7 @@ export function BookingLookupModal({
     }
   };
 
-  /** Cancels the verified booking via PATCH /api/appointments/:ref/status with isBotRequest=true. */
+  /** Cancels the verified booking via PATCH /api/appointments/:ref/status with source=WEB_PORTAL. */
   const handleCancel = async (): Promise<void> => {
     if (!result) {
       return;
@@ -97,7 +97,7 @@ export function BookingLookupModal({
     try {
       const updated = await updateAppointmentStatus(result.referenceCode, "Cancelled", {
         customerPhone: sanitizePhone(phone),
-        isBotRequest: true
+        source: "WEB_PORTAL"
       });
       setResult(updated);
       setCancelSuccess(true);

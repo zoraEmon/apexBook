@@ -31,7 +31,8 @@ import {
   BookingSource,
   BookingStatus,
   CreateAppointmentRequest,
-  normalizePhilippinePhone
+  normalizePhilippinePhone,
+  StatusUpdateSource
 } from "@apexbook/shared";
 import { CONFIG } from "../config.js";
 
@@ -341,22 +342,23 @@ export class BookingService {
   /**
    * Atomically updates an appointment's lifecycle status and broadcasts `BOOKING_UPDATED`.
    *
-   * Admin Dashboard requests may transition freely across all statuses.
-   * Requests originating from OpenClaw (`isBotRequest = true`) are restricted strictly
-   * to `Cancelled` and must match the stored `customerPhone`.
+   * Admin Dashboard requests (`source = "ADMIN_DASHBOARD"`) may transition freely across all statuses.
+   * Requests originating from non-admin channels (`"OPENCLAW_BOT"` or `"WEB_PORTAL"` self-service)
+   * are restricted strictly to `Cancelled` and must match the stored `customerPhone` (SRS §4.5).
    *
    * @param {string} referenceCode - Public booking reference code (case-insensitive, e.g., "APX-204").
    * @param {BookingStatus} newStatus - Target status ('Confirmed' | 'Completed' | 'No-Show' | 'Cancelled').
-   * @param {string} [customerPhone] - 11-digit PH mobile number required when `isBotRequest` is true.
-   * @param {boolean} [isBotRequest=false] - Whether this mutation was triggered via OpenClaw / self-service.
+   * @param {string} [customerPhone] - 11-digit PH mobile number required for non-admin channels.
+   * @param {StatusUpdateSource} [source="ADMIN_DASHBOARD"] - Verified caller channel derived from request source/header.
    * @returns {Promise<Appointment>} Updated Appointment record.
-   * @throws {BookingServiceError} 404 if booking not found, or 403 if bot verification fails.
+   * @throws {BookingServiceError} 404 if booking not found, 403 if channel permission/phone verification fails,
+   *   or 409 if reactivating an inactive booking collides with an occupied slot.
    */
   static async updateStatus(
     referenceCode: string,
     newStatus: BookingStatus,
     customerPhone?: string,
-    isBotRequest: boolean = false
+    source: StatusUpdateSource = "ADMIN_DASHBOARD"
   ): Promise<Appointment> {
     return await bookingMutex.runExclusive(async () => {
       const db = getDatabase();
@@ -375,13 +377,14 @@ export class BookingService {
           );
         }
 
-        // Enforce strict bot / self-service cancellation authorization rules (SRS 4.5)
-        if (isBotRequest) {
+        // Derive permissions from caller channel rather than a client boolean flag (SRS §4.5)
+        const isRestrictedChannel = source !== "ADMIN_DASHBOARD";
+        if (isRestrictedChannel) {
           if (newStatus !== "Cancelled") {
             throw new BookingServiceError(
               403,
               "FORBIDDEN",
-              "Bot assistant may only perform cancellation transitions."
+              `${source} requests may only perform cancellation transitions.`
             );
           }
           const sanitizedPhone = customerPhone ? normalizePhilippinePhone(customerPhone) : "";
