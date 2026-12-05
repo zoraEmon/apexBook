@@ -22,6 +22,28 @@ import {
 } from "@apexbook/shared";
 
 /**
+ * Resolves the optional API base URL from Vite's public `VITE_API_URL` environment variable
+ * (e.g., `http://localhost:3001` in Docker Compose setups), falling back to same-origin relative
+ * `/api/...` paths when unset. Safely guards `import.meta.env` for non-Vite Node test runtimes.
+ */
+const viteEnv = import.meta.env as ImportMetaEnv | undefined;
+const API_BASE_URL: string = (viteEnv?.VITE_API_URL ?? "").trim().replace(/\/+$/, "");
+
+/**
+ * Resolves a relative `/api/...` endpoint path against `VITE_API_URL` when configured,
+ * or returns the relative same-origin path unchanged when `VITE_API_URL` is unset.
+ *
+ * @param {string} path - Relative API endpoint path (e.g., "/api/catalog").
+ * @returns {string} Resolved URL suitable for `fetch` or `EventSource`.
+ */
+export function buildApiUrl(path: string): string {
+  if (!API_BASE_URL) {
+    return path;
+  }
+  return path.startsWith("/") ? `${API_BASE_URL}${path}` : `${API_BASE_URL}/${path}`;
+}
+
+/**
  * Typed error class thrown when any ApexBook API endpoint returns a non-2xx HTTP response.
  */
 export class ApiError extends Error {
@@ -84,7 +106,7 @@ async function parseJsonSafely<T>(res: Response): Promise<T | ApiErrorResponse> 
  * @throws {ApiError} When response.ok is false.
  */
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await fetch(buildApiUrl(url), {
     credentials: "include",
     ...init,
     headers: {

@@ -10,6 +10,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { SSEEventPayloadMap } from "@apexbook/shared";
+import { buildApiUrl } from "../api/client";
 
 /** Connection lifecycle status of the browser's EventSource stream. */
 export type SSEConnectionStatus = "connecting" | "connected" | "reconnecting";
@@ -43,7 +44,8 @@ export function useSSE(handlers: UseSSEHandlers): { status: SSEConnectionStatus 
   }, [handlers]);
 
   useEffect(() => {
-    const eventSource = new EventSource("/api/events");
+    // Resolve against VITE_API_URL in Docker Compose deployments or same-origin `/api/events` locally
+    const eventSource = new EventSource(buildApiUrl("/api/events"));
 
     // Server emits an explicit CONNECTED handshake event immediately upon stream setup
     const handleConnected = (): void => {
