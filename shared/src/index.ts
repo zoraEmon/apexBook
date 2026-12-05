@@ -9,6 +9,131 @@
  * Reference Code Standard: APX-XXX
  */
 
+/** Fixed UTC offset for Asia/Manila (UTC+8, no Daylight Saving Time) in milliseconds. */
+const MANILA_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+/**
+ * Snapshot of the current wall-clock calendar date and elapsed minutes in Asia/Manila (UTC+8).
+ */
+export interface ManilaNow {
+  /** Calendar date in YYYY-MM-DD format anchored to Asia/Manila. */
+  date: string;
+  /** Elapsed whole minutes since 00:00 Asia/Manila (0–1439). */
+  minutes: number;
+}
+
+/**
+ * Converts a 24-hour "HH:mm" time string into total minutes elapsed since midnight.
+ *
+ * @param {string} time24 - 24-hour time string in "HH:mm" format (e.g., "09:30").
+ * @returns {number} Minutes since 00:00 (e.g., 570).
+ */
+export function timeToMinutes(time24: string): number {
+  const [hours, minutes] = time24.split(":").map(Number);
+  return hours * 60 + minutes;
+}
+
+/**
+ * Computes the current calendar date (`YYYY-MM-DD`) and elapsed minutes since midnight
+ * anchored strictly to `Asia/Manila` (`UTC+8`), independent of the host OS or browser timezone.
+ *
+ * @param {Date} [referenceNow=new Date()] - Optional clock reference for deterministic testing.
+ * @returns {ManilaNow} Current Manila calendar date and minutes elapsed since 00:00.
+ */
+export function getManilaNow(referenceNow: Date = new Date()): ManilaNow {
+  // Philippines observes fixed UTC+8 year-round (no DST), so shifting UTC epoch by +8h is exact
+  const manilaUtcView = new Date(referenceNow.getTime() + MANILA_UTC_OFFSET_MS);
+  const year = manilaUtcView.getUTCFullYear();
+  const month = String(manilaUtcView.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(manilaUtcView.getUTCDate()).padStart(2, "0");
+  const minutes = manilaUtcView.getUTCHours() * 60 + manilaUtcView.getUTCMinutes();
+
+  return {
+    date: `${year}-${month}-${day}`,
+    minutes
+  };
+}
+
+/**
+ * Computes an ISO calendar date string (`YYYY-MM-DD`) anchored strictly to `Asia/Manila` (`UTC+8`),
+ * optionally offset by a whole number of days from Manila today without host-DST drift.
+ *
+ * @param {number} [offsetDays=0] - Whole days to add (e.g., -1 = Yesterday, 0 = Today, 1 = Tomorrow).
+ * @param {Date} [referenceNow=new Date()] - Optional clock reference for deterministic testing.
+ * @returns {string} ISO calendar date string in YYYY-MM-DD format.
+ */
+export function getManilaDateString(
+  offsetDays: number = 0,
+  referenceNow: Date = new Date()
+): string {
+  // Apply fixed UTC+8 offset and optional day offset using UTC getters to avoid host timezone/DST drift
+  const shiftedMs =
+    referenceNow.getTime() + MANILA_UTC_OFFSET_MS + offsetDays * 24 * 60 * 60 * 1000;
+  const manilaUtcView = new Date(shiftedMs);
+  const year = manilaUtcView.getUTCFullYear();
+  const month = String(manilaUtcView.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(manilaUtcView.getUTCDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Checks whether a `YYYY-MM-DD` calendar date is strictly earlier than today in `Asia/Manila` (`UTC+8`).
+ *
+ * @param {string} dateStr - Calendar date in YYYY-MM-DD format.
+ * @param {Date} [referenceNow=new Date()] - Optional clock reference for deterministic testing.
+ * @returns {boolean} True if `dateStr` is strictly before Manila today.
+ */
+export function isPastManilaDate(dateStr: string, referenceNow: Date = new Date()): boolean {
+  const { date: todayManila } = getManilaNow(referenceNow);
+  // Lexicographical comparison is exact for zero-padded ISO YYYY-MM-DD strings
+  return dateStr < todayManila;
+}
+
+/**
+ * Checks whether a 24-hour "HH:mm" start time on today's Manila calendar date has already
+ * passed (or already started) relative to the current `Asia/Manila` clock (NFR-03).
+ *
+ * @param {string} dateStr - Target calendar date in YYYY-MM-DD format (Asia/Manila).
+ * @param {string} startTime - Candidate 24-hour start time in HH:mm format.
+ * @param {Date} [referenceNow=new Date()] - Optional clock reference for deterministic testing.
+ * @returns {boolean} True if `dateStr` is Manila today and `startTime` is <= current Manila minute.
+ */
+export function isPastManilaTimeOnToday(
+  dateStr: string,
+  startTime: string,
+  referenceNow: Date = new Date()
+): boolean {
+  const { date: todayManila, minutes: currentManilaMinutes } = getManilaNow(referenceNow);
+
+  // Only today's date requires intra-day comparison; future dates are never past
+  if (dateStr !== todayManila) {
+    return false;
+  }
+
+  // Treat slots at or before the current Manila minute as elapsed so already-started slots cannot be booked
+  return timeToMinutes(startTime) <= currentManilaMinutes;
+}
+
+/**
+ * Evaluates whether a `(dateStr, startTime)` slot has already passed in `Asia/Manila` (`UTC+8`).
+ * Returns true for any past calendar date OR any elapsed start time on today's Manila date.
+ *
+ * @param {string} dateStr - Calendar date in YYYY-MM-DD format (Asia/Manila).
+ * @param {string} startTime - Candidate 24-hour start time in HH:mm format.
+ * @param {Date} [referenceNow=new Date()] - Optional clock reference for deterministic testing.
+ * @returns {boolean} True if the slot is in the past and cannot be booked.
+ */
+export function isPastManilaSlot(
+  dateStr: string,
+  startTime: string,
+  referenceNow: Date = new Date()
+): boolean {
+  return (
+    isPastManilaDate(dateStr, referenceNow) ||
+    isPastManilaTimeOnToday(dateStr, startTime, referenceNow)
+  );
+}
+
 /** Allowed business categories for services in the SME catalog. */
 export type ServiceCategory = "Consultation" | "Full Package" | "Express";
 

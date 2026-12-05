@@ -30,6 +30,7 @@ import {
   formatPhp,
   formatTime12h,
   getManilaDateString,
+  isPastManilaSlot,
   PH_PHONE_REGEX,
   sanitizePhone
 } from "../../utils/format";
@@ -603,8 +604,15 @@ export async function processOpenClawMessage(
 
       const openSlots = avail.slots.filter((s) => s.available).slice(0, 5);
       if (openSlots.length === 0) {
+        // Distinguish elapsed operating-hour slots (e.g., evening Manila time) from fully booked schedules
+        const allSlotsElapsed =
+          avail.slots.length > 0 &&
+          avail.slots.every((s) => isPastManilaSlot(targetDate, s.startTime));
+
         return {
-          text: `All slots for **${service.name}** on **${formatDateLabel(targetDate)}** are currently taken. Please pick another date (YYYY-MM-DD).`,
+          text: allSlotsElapsed
+            ? `All operating-hour slots (\`09:00–18:00\` Asia/Manila) for **${service.name}** on **${formatDateLabel(targetDate)}** have already passed. Would you like to book for tomorrow or another date?`
+            : `All slots for **${service.name}** on **${formatDateLabel(targetDate)}** are currently taken. Please pick another date (YYYY-MM-DD).`,
           traces,
           quickReplies: [`Tomorrow (${getManilaDateString(1)})`, getManilaDateString(2)],
           nextState: { ...next, date: undefined, startTime: undefined }

@@ -174,16 +174,7 @@ export class BookingService {
       // Capture a single Asia/Manila clock snapshot for the entire booking validation transaction
       const now = new Date();
 
-      // 1. Reject bookings on past calendar dates relative to Asia/Manila with HTTP 400 (NFR-03)
-      if (isPastManilaDate(payload.date, now)) {
-        throw new BookingServiceError(
-          400,
-          "ERR_PAST_DATE",
-          `Cannot book an appointment on a past date (${payload.date}). Please select today or a future date.`
-        );
-      }
-
-      // 2. Validate that the requested service exists in the catalog
+      // 1. Validate that the requested service exists in the catalog
       const serviceRow = db
         .prepare("SELECT id, duration_minutes FROM services WHERE id = ?")
         .get(payload.serviceId) as DBServiceRow | undefined;
@@ -197,7 +188,7 @@ export class BookingService {
       }
       const durationMinutes = serviceRow.duration_minutes;
 
-      // 3. Enforce specialist qualification when a specific specialist is requested (FR-03)
+      // 2. Enforce specialist qualification when a specific specialist is requested (FR-03)
       if (
         payload.specialistId !== "ANY" &&
         !isSpecialistEligibleForService(payload.serviceId, payload.specialistId)
@@ -209,7 +200,7 @@ export class BookingService {
         );
       }
 
-      // 4. Validate 30-minute interval alignment and operating hours closing boundary (FR-01, TC-03)
+      // 3. Validate 30-minute interval alignment and operating hours closing boundary (FR-01, TC-03)
       const startMinutes = timeToMinutes(payload.startTime);
       const endMinutes = startMinutes + durationMinutes;
       const { START_MINUTES, END_MINUTES, SLOT_INTERVAL } = CONFIG.BUSINESS_HOURS;
@@ -230,7 +221,15 @@ export class BookingService {
         );
       }
 
-      // 5. Reject elapsed start times on today's Asia/Manila date with HTTP 400 before conflict check (NFR-03)
+      // 4. Reject past calendar dates and elapsed start times on today's Asia/Manila date symmetrically with HTTP 400 (NFR-03)
+      if (isPastManilaDate(payload.date, now)) {
+        throw new BookingServiceError(
+          400,
+          "ERR_PAST_DATE",
+          `Cannot book an appointment on a past date (${payload.date}). Please select today or a future date.`
+        );
+      }
+
       if (isPastManilaTimeOnToday(payload.date, payload.startTime, now)) {
         throw new BookingServiceError(
           400,
@@ -239,7 +238,7 @@ export class BookingService {
         );
       }
 
-      // 6. Execute availability re-check and INSERT atomically inside SQLite BEGIN IMMEDIATE transaction
+      // 5. Execute availability re-check and INSERT atomically inside SQLite BEGIN IMMEDIATE transaction
       const executeAtomicInsert = db.transaction((): Appointment => {
         const slots = getAvailableSlots(
           payload.date,

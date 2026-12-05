@@ -19,11 +19,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
-import type {
-  ApiErrorResponse,
-  Appointment,
-  AvailabilityResponse,
-  DemoResetResponse
+import {
+  getManilaNow,
+  isPastManilaDate,
+  timeToMinutes,
+  type ApiErrorResponse,
+  type Appointment,
+  type AvailabilityResponse,
+  type DemoResetResponse
 } from "@apexbook/shared";
 
 // Point SQLite to an isolated temporary database before importing server modules
@@ -145,7 +148,7 @@ function connectSSE(): Promise<{
   });
 }
 
-describe("ApexBook Verification Matrix (TC-01 through TC-05)", () => {
+describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
   before(async () => {
     const app = createApp();
     await new Promise<void>((resolve) => {
@@ -657,6 +660,33 @@ describe("ApexBook Verification Matrix (TC-01 through TC-05)", () => {
       assert.equal(futureSlotToday.status, 201);
       assert.match(futureSlotToday.body.referenceCode, /^APX-[A-Z0-9]{3}$/);
 
+      // 4b. Double-booking today's 14:30 slot at 14:15 -> 409 ERR_SLOT_TAKEN with only future suggestedSlots
+      const conflictToday = await apiRequest<ApiErrorResponse>("/api/appointments", {
+        method: "POST",
+        body: JSON.stringify({
+          serviceId: "srv-01",
+          specialistId: "stf-03",
+          date: today,
+          startTime: "14:30",
+          customerName: "Conflicting Today Customer",
+          customerPhone: "09181112222",
+          source: "WEB_PORTAL"
+        })
+      });
+      assert.equal(conflictToday.status, 409);
+      assert.equal(conflictToday.body.error, "ERR_SLOT_TAKEN");
+      assert.ok(
+        Array.isArray(conflictToday.body.suggestedSlots) &&
+          conflictToday.body.suggestedSlots.length > 0,
+        "409 Conflict on today must include alternative suggestedSlots"
+      );
+      for (const altSlot of conflictToday.body.suggestedSlots) {
+        assert.ok(
+          timeToMinutes(altSlot) > timeToMinutes("14:15"),
+          `Suggested slot ${altSlot} on today at 14:15 Manila must never be in the past`
+        );
+      }
+
       // 5. Exact start-minute boundary: advance mocked clock to 15:00 Manila -> 15:00 is now rejected with 400
       t.mock.timers.setTime(new Date("2026-12-04T07:00:00.000Z").getTime());
 
@@ -674,6 +704,17 @@ describe("ApexBook Verification Matrix (TC-01 through TC-05)", () => {
       });
       assert.equal(exactBoundaryRes.status, 400);
       assert.equal(exactBoundaryRes.body.error, "ERR_PAST_TIME");
+
+      // 6. UTC-to-Manila midnight rollover: 2026-12-04T16:30:00Z is already 2026-12-05 00:30 in Asia/Manila
+      const utcRolloverDate = new Date("2026-12-04T16:30:00.000Z");
+      const manilaAfterMidnight = getManilaNow(utcRolloverDate);
+      assert.equal(manilaAfterMidnight.date, "2026-12-05");
+      assert.equal(manilaAfterMidnight.minutes, 30);
+      assert.equal(
+        isPastManilaDate("2026-12-04", utcRolloverDate),
+        true,
+        "2026-12-04 must be treated as a past date once Asia/Manila crosses midnight at 16:00 UTC"
+      );
     } finally {
       t.mock.timers.reset();
     }
