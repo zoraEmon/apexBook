@@ -9,7 +9,12 @@
 
 import { AlertCircle, CalendarDays, Clock, Sparkles, UserCheck } from "lucide-react";
 import type { ServiceItem, Specialist, TimeSlot } from "@apexbook/shared";
-import { formatDateLabel, formatTime12h, getManilaDateString } from "../../utils/format";
+import {
+  formatDateLabel,
+  formatTime12h,
+  getManilaDateString,
+  isPastManilaSlot
+} from "../../utils/format";
 
 /**
  * Props contract for SlotPicker.
@@ -219,6 +224,8 @@ export function SlotPicker({
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
             {slots.map((slot) => {
               const isSelected = selectedStartTime === slot.startTime && slot.available;
+              // Distinguish elapsed Asia/Manila slots from active customer bookings for clear UX
+              const isPast = !slot.available && isPastManilaSlot(selectedDate, slot.startTime);
 
               return (
                 <button
@@ -245,7 +252,11 @@ export function SlotPicker({
                     }`}
                   >
                     {!slot.available ? (
-                      "Booked"
+                      isPast ? (
+                        "Past"
+                      ) : (
+                        "Booked"
+                      )
                     ) : (
                       <span className="inline-flex items-center gap-0.5">
                         <UserCheck className="w-2.5 h-2.5" />

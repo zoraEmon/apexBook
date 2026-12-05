@@ -10,8 +10,26 @@
 
 import { CONFIG } from "../config.js";
 import { getDatabase } from "../db/database.js";
-import { getManilaDateString } from "../db/seeder.js";
-import { Specialist, TimeSlot } from "@apexbook/shared";
+import {
+  getManilaNow,
+  isPastManilaDate,
+  isPastManilaSlot,
+  isPastManilaTimeOnToday,
+  ManilaNow,
+  Specialist,
+  TimeSlot,
+  timeToMinutes
+} from "@apexbook/shared";
+
+// Re-export shared Asia/Manila time utilities so server callers keep a single import surface
+export {
+  getManilaNow,
+  isPastManilaDate,
+  isPastManilaSlot,
+  isPastManilaTimeOnToday,
+  timeToMinutes
+};
+export type { ManilaNow };
 
 /**
  * Raw SQLite row shape for records fetched from the `specialists` table.
@@ -46,17 +64,6 @@ interface DBAppointmentRow {
 }
 
 /**
- * Converts a 24-hour "HH:mm" time string into total minutes from midnight.
- *
- * @param {string} timeStr - Time string in "HH:mm" format (e.g., "09:30").
- * @returns {number} Minutes elapsed since 00:00 (e.g., 570).
- */
-export function timeToMinutes(timeStr: string): number {
-  const [hours, minutes] = timeStr.split(":").map(Number);
-  return hours * 60 + minutes;
-}
-
-/**
  * Converts total minutes from midnight into a zero-padded 24-hour "HH:mm" string.
  *
  * @param {number} minutes - Total minutes since midnight (e.g., 570).
@@ -85,18 +92,6 @@ export function intervalsOverlap(
   endB: number
 ): boolean {
   return startA < endB && endA > startB;
-}
-
-/**
- * Checks whether a YYYY-MM-DD calendar date is strictly earlier than today in Asia/Manila (UTC+8).
- *
- * @param {string} dateStr - Calendar date in YYYY-MM-DD format.
- * @returns {boolean} True if the date is in the past relative to Manila today.
- */
-export function isPastManilaDate(dateStr: string): boolean {
-  const todayManila = getManilaDateString(0);
-  // Lexicographical comparison is exact for ISO YYYY-MM-DD strings
-  return dateStr < todayManila;
 }
 
 /**
@@ -137,20 +132,23 @@ export function isSpecialistEligibleForService(serviceId: string, specialistId: 
 
 /**
  * Dynamically computes all 30-minute candidate slots for a given date, service, and specialist.
- * Enforces the 18:00 closing boundary rule (S + D <= 1080) and checks collisions exclusively
- * against active ('Confirmed' or 'Completed') appointments.
+ * Enforces the 18:00 closing boundary rule (S + D <= 1080), marks past dates and elapsed
+ * start times on today's Asia/Manila date as unavailable (NFR-03), and checks collisions
+ * exclusively against active ('Confirmed' or 'Completed') appointments.
  *
  * @param {string} date - Target date in YYYY-MM-DD format (Asia/Manila).
  * @param {string} serviceId - Target ServiceItem.id.
  * @param {number} durationMinutes - Service duration in minutes (30, 60, or 90).
  * @param {string} [requestedSpecialistId="ANY"] - Specific Specialist.id or "ANY".
+ * @param {Date} [referenceNow=new Date()] - Optional clock reference for deterministic testing.
  * @returns {TimeSlot[]} Ordered list of TimeSlot objects with availability flags and free specialist IDs.
  */
 export function getAvailableSlots(
   date: string,
   serviceId: string,
   durationMinutes: number,
-  requestedSpecialistId: string = "ANY"
+  requestedSpecialistId: string = "ANY",
+  referenceNow: Date = new Date()
 ): TimeSlot[] {
   const db = getDatabase();
 
@@ -171,16 +169,24 @@ export function getAvailableSlots(
       ? eligibleSpecialists.filter((s) => s.id === requestedSpecialistId)
       : eligibleSpecialists;
 
+  // Capture current Asia/Manila clock snapshot once for consistent slot evaluation across the loop
+  const { date: todayManila, minutes: currentManilaMinutes } = getManilaNow(referenceNow);
+  const isPastDate = date < todayManila;
+  const isToday = date === todayManila;
+
   // 2. Query only active appointments (Cancelled and No-Show immediately release their slots)
-  const activeAppts = db
-    .prepare(
-      `
+  // Skip DB query entirely for past calendar dates since every slot is unconditionally unavailable
+  const activeAppts = isPastDate
+    ? []
+    : (db
+        .prepare(
+          `
       SELECT id, specialist_id, start_time, end_time, status
       FROM appointments
       WHERE date = ? AND status IN ('Confirmed', 'Completed')
     `
-    )
-    .all(date) as DBAppointmentRow[];
+        )
+        .all(date) as DBAppointmentRow[]);
 
   // 3. Iterate 30-minute candidate intervals across operating hours (09:00 - 18:00)
   const slots: TimeSlot[] = [];
@@ -191,6 +197,17 @@ export function getAvailableSlots(
 
     // Enforce closing boundary rule: S_new + D <= 1080 (18:00)
     if (eMin > END_MINUTES) {
+      continue;
+    }
+
+    // Mark past calendar dates and elapsed start times on today's Manila date unavailable (NFR-03)
+    if (isPastDate || (isToday && sMin <= currentManilaMinutes)) {
+      slots.push({
+        startTime: minutesToTime(sMin),
+        endTime: minutesToTime(eMin),
+        available: false,
+        availableSpecialistIds: []
+      });
       continue;
     }
 

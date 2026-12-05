@@ -163,10 +163,10 @@
       },
       "responses": {
         "201": "Returns persisted Appointment with unique referenceCode (APX-XXX) and emits BOOKING_CREATED SSE event.",
-        "400": "ERR_EXCEEDS_OPERATING_HOURS or ERR_INVALID_SLOT_INTERVAL when time violates 09:00-18:00 / 30-min rules.",
+        "400": "ERR_PAST_DATE, ERR_PAST_TIME, ERR_EXCEEDS_OPERATING_HOURS, or ERR_INVALID_SLOT_INTERVAL when date/time is in the past or violates 09:00-18:00 / 30-min rules.",
         "404": "SERVICE_NOT_FOUND when serviceId is invalid.",
         "409": "ERR_SLOT_TAKEN with up to 3 nearest alternative start times in suggestedSlots for immediate conflict recovery.",
-        "422": "VALIDATION_FAILED, ERR_PAST_DATE, or ERR_SPECIALIST_INELIGIBLE."
+        "422": "VALIDATION_FAILED or ERR_SPECIALIST_INELIGIBLE."
       }
     },
     {
