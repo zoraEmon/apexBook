@@ -60,6 +60,11 @@ apexBook/
 npm install
 ```
 
+### Environment Setup (Admin Dashboard)
+Admin status transitions fail closed until a server-only `ADMIN_API_KEY` is provisioned:
+- **Local development (`npm run dev`):** copy [`server/.env.example`](./server/.env.example) to `server/.env` and set `ADMIN_API_KEY` (e.g., `openssl rand -hex 32`).
+- **Docker Compose (`docker compose up`):** copy [`.env.example`](./.env.example) to `.env` in the repository root and set `ADMIN_API_KEY` (see [`docs/DOCKER_GUIDE.md`](./docs/DOCKER_GUIDE.md)).
+
 ### Development
 ```bash
 # Run both server and client concurrently

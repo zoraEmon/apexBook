@@ -12,6 +12,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import { getDatabase } from "../db/database.js";
+import { authenticateAdminRequest } from "../services/adminAuth.js";
 import {
   BookingService,
   BookingServiceError,
@@ -19,10 +20,13 @@ import {
   mapAppointmentRow
 } from "../services/bookingService.js";
 import {
+  APEXBOOK_SOURCE_HEADER,
   Appointment,
   BookingStatus,
   normalizePhilippinePhone,
-  PH_PHONE_REGEX
+  PH_PHONE_REGEX,
+  STATUS_UPDATE_SOURCES,
+  StatusUpdateSource
 } from "@apexbook/shared";
 
 /** Express router mounted at `/api/appointments`. */
@@ -56,14 +60,27 @@ const createAppointmentSchema = z.object({
 });
 
 /**
- * Zod validation schema for PATCH /api/appointments/:referenceCode/status request bodies.
- * Normalizes and validates `customerPhone` when supplied for bot/self-service verification.
+ * Reusable Zod schema normalizing caller channel values (trim + uppercase) before validating
+ * against `STATUS_UPDATE_SOURCES`, keeping `body.source` consistent with `X-ApexBook-Source`.
  */
-const updateStatusSchema = z.object({
-  status: z.enum(["Confirmed", "Completed", "No-Show", "Cancelled"]),
-  customerPhone: normalizedPhPhoneSchema.optional(),
-  isBotRequest: z.boolean().optional()
-});
+const normalizedStatusSourceSchema = z
+  .string()
+  .transform((val) => val.trim().toUpperCase())
+  .pipe(z.enum(STATUS_UPDATE_SOURCES));
+
+/**
+ * Zod validation schema for PATCH /api/appointments/:referenceCode/status request bodies.
+ * Normalizes and validates `customerPhone` and optional `source` channel (SRS §4.5).
+ * Uses `.strict()` so removed/unknown fields (such as legacy `isBotRequest`) are rejected
+ * with 422 VALIDATION_FAILED rather than silently stripped and upgraded to admin privileges.
+ */
+const updateStatusSchema = z
+  .object({
+    status: z.enum(["Confirmed", "Completed", "No-Show", "Cancelled"]),
+    customerPhone: normalizedPhPhoneSchema.optional(),
+    source: normalizedStatusSourceSchema.optional()
+  })
+  .strict();
 
 /**
  * GET /api/appointments
@@ -174,10 +191,35 @@ appointmentsRouter.get("/:referenceCode", (req, res) => {
 /**
  * PATCH /api/appointments/:referenceCode/status
  * Transitions an appointment's lifecycle status and emits a real-time BOOKING_UPDATED SSE event.
+ * Derives caller permissions from the `X-ApexBook-Source` header and/or `source` body field (SRS §4.5).
  */
 appointmentsRouter.patch("/:referenceCode/status", async (req, res) => {
   try {
     const normalizedRef = req.params.referenceCode.trim().toUpperCase();
+
+    // 1. Parse and validate optional X-ApexBook-Source header (reject duplicate/unknown header values)
+    const rawSourceHeader = req.headers[APEXBOOK_SOURCE_HEADER];
+    let headerSource: StatusUpdateSource | undefined;
+
+    if (rawSourceHeader !== undefined) {
+      if (typeof rawSourceHeader !== "string") {
+        return res.status(422).json({
+          error: "VALIDATION_FAILED",
+          message: `Header ${APEXBOOK_SOURCE_HEADER} must be a single valid source value.`
+        });
+      }
+
+      const normalizedHeader = rawSourceHeader.trim().toUpperCase();
+      if (!(STATUS_UPDATE_SOURCES as readonly string[]).includes(normalizedHeader)) {
+        return res.status(422).json({
+          error: "VALIDATION_FAILED",
+          message: `Invalid ${APEXBOOK_SOURCE_HEADER} header. Must be ADMIN_DASHBOARD, WEB_PORTAL, or OPENCLAW_BOT.`
+        });
+      }
+      headerSource = normalizedHeader as StatusUpdateSource;
+    }
+
+    // 2. Validate request body (status, optional normalized customerPhone, optional source)
     const parseResult = updateStatusSchema.safeParse(req.body);
 
     if (!parseResult.success) {
@@ -189,6 +231,27 @@ appointmentsRouter.patch("/:referenceCode/status", async (req, res) => {
         return res.status(422).json({
           error: "VALIDATION_FAILED",
           message: "Phone must be a valid 11-digit Philippine mobile (09XXXXXXXXX).",
+          details: parseResult.error.format()
+        });
+      }
+
+      const hasSourceError = parseResult.error.issues.some((issue) => issue.path[0] === "source");
+      if (hasSourceError) {
+        return res.status(422).json({
+          error: "VALIDATION_FAILED",
+          message: "Invalid source value. Must be ADMIN_DASHBOARD, WEB_PORTAL, or OPENCLAW_BOT.",
+          details: parseResult.error.format()
+        });
+      }
+
+      const hasUnrecognizedKeys = parseResult.error.issues.some(
+        (issue) => issue.code === "unrecognized_keys"
+      );
+      if (hasUnrecognizedKeys) {
+        return res.status(422).json({
+          error: "VALIDATION_FAILED",
+          message:
+            "Unknown or deprecated fields in status update payload (use source / X-ApexBook-Source instead of isBotRequest).",
           details: parseResult.error.format()
         });
       }
@@ -209,13 +272,49 @@ appointmentsRouter.patch("/:referenceCode/status", async (req, res) => {
       });
     }
 
-    const { status, customerPhone, isBotRequest } = parseResult.data;
+    const { status, customerPhone, source: bodySource } = parseResult.data;
+
+    // 3. Reject conflicting header vs body source to prevent channel spoofing
+    if (headerSource !== undefined && bodySource !== undefined && headerSource !== bodySource) {
+      return res.status(403).json({
+        error: "FORBIDDEN",
+        message: "Conflicting request source between header and body."
+      });
+    }
+
+    // 4. Verify server-side admin authentication (HttpOnly session cookie or X-ApexBook-Admin-Key);
+    //    unauthenticated callers can never escalate to ADMIN_DASHBOARD by controlling or omitting `source`.
+    const adminAuth = authenticateAdminRequest(req);
+
+    // Reject requests that explicitly supply an invalid/duplicated admin key header rather than downgrading
+    if (adminAuth.invalidHeaderProvided) {
+      return res.status(401).json({
+        error: "UNAUTHORIZED",
+        message: "Invalid admin credentials."
+      });
+    }
+
+    const claimedSource: StatusUpdateSource | undefined = headerSource ?? bodySource;
+
+    // Explicitly claiming ADMIN_DASHBOARD without a verified server-side admin session or key is rejected
+    if (claimedSource === "ADMIN_DASHBOARD" && !adminAuth.authenticated) {
+      return res.status(401).json({
+        error: "UNAUTHORIZED",
+        message: "Admin session or valid credentials are required for ADMIN_DASHBOARD status transitions."
+      });
+    }
+
+    // Fail closed when `source` is omitted: only server-verified admin requests resolve to
+    // ADMIN_DASHBOARD; unauthenticated callers default to restricted WEB_PORTAL self-service.
+    // Explicit WEB_PORTAL / OPENCLAW_BOT requests stay restricted even if an admin cookie is present.
+    const effectiveSource: StatusUpdateSource =
+      claimedSource ?? (adminAuth.authenticated ? "ADMIN_DASHBOARD" : "WEB_PORTAL");
 
     const updated = await BookingService.updateStatus(
       normalizedRef,
       status as BookingStatus,
       customerPhone,
-      Boolean(isBotRequest)
+      effectiveSource
     );
 
     return res.json(updated);

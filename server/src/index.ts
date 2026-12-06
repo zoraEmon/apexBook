@@ -19,6 +19,7 @@ import { availabilityRouter } from "./routes/availability.js";
 import { appointmentsRouter } from "./routes/appointments.js";
 import { eventsRouter } from "./routes/events.js";
 import { demoRouter } from "./routes/demo.js";
+import { adminRouter } from "./routes/admin.js";
 
 /**
  * Builds and configures the ApexBook Express application, ensuring SQLite schema
@@ -29,10 +30,29 @@ import { demoRouter } from "./routes/demo.js";
 export function createApp(): Express {
   const app = express();
 
-  // Allow cross-origin requests from the Vite dev server and external OpenClaw runtimes
+  // Only trust reverse-proxy headers (X-Forwarded-Proto / X-Forwarded-For) when explicitly enabled
+  // via TRUST_PROXY so direct clients cannot spoof TLS status or rate-limit source IPs.
+  app.set("trust proxy", CONFIG.TRUST_PROXY);
+
+  // Parse explicit allowed browser origins from CONFIG.CLIENT_ORIGIN (comma-separated).
+  // Never reflect arbitrary `Origin` headers with `credentials: true` to protect HttpOnly admin cookies.
+  const allowedOrigins = new Set(
+    CONFIG.CLIENT_ORIGIN.split(",")
+      .map((origin) => origin.trim())
+      .filter(Boolean)
+  );
+
   app.use(
     cors({
-      origin: true,
+      origin: (requestOrigin, callback) => {
+        // Permit non-browser clients (OpenClaw runtime, curl, server tests) with no Origin header
+        // and explicitly allowlisted Web Portal origins.
+        if (!requestOrigin || allowedOrigins.has(requestOrigin)) {
+          callback(null, true);
+          return;
+        }
+        callback(null, false);
+      },
       credentials: true
     })
   );
@@ -59,6 +79,7 @@ export function createApp(): Express {
   });
 
   // Mount domain REST & SSE route modules
+  app.use("/api/admin", adminRouter);
   app.use("/api/catalog", catalogRouter);
   app.use("/api/availability", availabilityRouter);
   app.use("/api/appointments", appointmentsRouter);

@@ -181,9 +181,12 @@
         "cancel": {
           "method": "PATCH",
           "path": "/api/appointments/:referenceCode/status",
+          "headers": {
+            "X-ApexBook-Source": "OPENCLAW_BOT"
+          },
           "injectedFields": {
             "status": "Cancelled",
-            "isBotRequest": true
+            "source": "OPENCLAW_BOT"
           }
         }
       },

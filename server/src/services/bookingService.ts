@@ -31,7 +31,8 @@ import {
   BookingSource,
   BookingStatus,
   CreateAppointmentRequest,
-  normalizePhilippinePhone
+  normalizePhilippinePhone,
+  StatusUpdateSource
 } from "@apexbook/shared";
 import { CONFIG } from "../config.js";
 
@@ -341,23 +342,47 @@ export class BookingService {
   /**
    * Atomically updates an appointment's lifecycle status and broadcasts `BOOKING_UPDATED`.
    *
-   * Admin Dashboard requests may transition freely across all statuses.
-   * Requests originating from OpenClaw (`isBotRequest = true`) are restricted strictly
-   * to `Cancelled` and must match the stored `customerPhone`.
+   * Server-verified Admin Dashboard requests (`source = "ADMIN_DASHBOARD"`) may transition freely
+   * across all statuses. Requests originating from non-admin or unauthenticated channels
+   * (`"OPENCLAW_BOT"` or `"WEB_PORTAL"` self-service — the fail-closed default) are restricted
+   * strictly to `Cancelled` and must match the stored `customerPhone` (SRS §4.5).
    *
    * @param {string} referenceCode - Public booking reference code (case-insensitive, e.g., "APX-204").
    * @param {BookingStatus} newStatus - Target status ('Confirmed' | 'Completed' | 'No-Show' | 'Cancelled').
-   * @param {string} [customerPhone] - 11-digit PH mobile number required when `isBotRequest` is true.
-   * @param {boolean} [isBotRequest=false] - Whether this mutation was triggered via OpenClaw / self-service.
+   * @param {string} [customerPhone] - 11-digit PH mobile number required for non-admin channels.
+   * @param {StatusUpdateSource} [source="WEB_PORTAL"] - Verified caller channel (defaults fail-closed to non-admin).
    * @returns {Promise<Appointment>} Updated Appointment record.
-   * @throws {BookingServiceError} 404 if booking not found, or 403 if bot verification fails.
+   * @throws {BookingServiceError} 404 if booking not found, 403 if channel permission/phone verification fails,
+   *   or 409 if reactivating an inactive booking collides with an occupied slot.
    */
   static async updateStatus(
     referenceCode: string,
     newStatus: BookingStatus,
     customerPhone?: string,
-    isBotRequest: boolean = false
+    source: StatusUpdateSource = "WEB_PORTAL"
   ): Promise<Appointment> {
+    // Derive channel permissions before acquiring the DB lock or probing reference existence (SRS §4.5).
+    // Unconditionally forbidden non-admin transitions (non-Cancelled or missing phone) return 403
+    // immediately so callers cannot use 404 vs 403 as a booking reference-code existence oracle.
+    const isRestrictedChannel = source !== "ADMIN_DASHBOARD";
+    const sanitizedPhone = customerPhone ? normalizePhilippinePhone(customerPhone) : "";
+    if (isRestrictedChannel) {
+      if (newStatus !== "Cancelled") {
+        throw new BookingServiceError(
+          403,
+          "FORBIDDEN",
+          `${source} requests may only perform cancellation transitions.`
+        );
+      }
+      if (!sanitizedPhone) {
+        throw new BookingServiceError(
+          403,
+          "FORBIDDEN",
+          "Customer phone verification failed."
+        );
+      }
+    }
+
     return await bookingMutex.runExclusive(async () => {
       const db = getDatabase();
       const normalizedRef = referenceCode.trim().toUpperCase();
@@ -375,23 +400,13 @@ export class BookingService {
           );
         }
 
-        // Enforce strict bot / self-service cancellation authorization rules (SRS 4.5)
-        if (isBotRequest) {
-          if (newStatus !== "Cancelled") {
-            throw new BookingServiceError(
-              403,
-              "FORBIDDEN",
-              "Bot assistant may only perform cancellation transitions."
-            );
-          }
-          const sanitizedPhone = customerPhone ? normalizePhilippinePhone(customerPhone) : "";
-          if (!sanitizedPhone || row.customer_phone !== sanitizedPhone) {
-            throw new BookingServiceError(
-              403,
-              "FORBIDDEN",
-              "Customer phone verification failed."
-            );
-          }
+        // Enforce phone ownership match against the persisted appointment record for non-admin channels
+        if (isRestrictedChannel && row.customer_phone !== sanitizedPhone) {
+          throw new BookingServiceError(
+            403,
+            "FORBIDDEN",
+            "Customer phone verification failed."
+          );
         }
 
         // Prevent double-booking when reactivating an inactive appointment (Cancelled/No-Show -> Confirmed/Completed)

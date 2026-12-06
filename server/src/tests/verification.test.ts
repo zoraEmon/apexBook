@@ -12,6 +12,7 @@
  * Target Timezone: Asia/Manila (UTC+8)
  */
 
+import { randomBytes } from "node:crypto";
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -20,22 +21,37 @@ import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import {
+  APEXBOOK_ADMIN_KEY_HEADER,
+  APEXBOOK_SOURCE_HEADER,
   getManilaNow,
   isPastManilaDate,
   timeToMinutes,
+  type AdminSessionStatusResponse,
   type ApiErrorResponse,
   type Appointment,
   type AvailabilityResponse,
   type DemoResetResponse
 } from "@apexbook/shared";
 
-// Point SQLite to an isolated temporary database before importing server modules
+// Point SQLite to an isolated temporary database and provision an ephemeral per-run admin secret
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "apexbook-test-"));
 process.env.DATABASE_PATH = path.join(tempDir, "test.db");
+const TEST_ADMIN_API_KEY = randomBytes(24).toString("hex");
+process.env.ADMIN_API_KEY = TEST_ADMIN_API_KEY;
 
 import { createApp } from "../index.js";
 import { closeDatabase } from "../db/database.js";
 import { getManilaDateString } from "../db/seeder.js";
+import {
+  clearAllAdminAuthRateLimits,
+  MAX_FAILED_ADMIN_AUTH_ATTEMPTS
+} from "../services/adminAuth.js";
+
+/** Reusable server-verified admin headers for authenticated Admin Dashboard test requests. */
+const ADMIN_AUTH_HEADERS: Record<string, string> = {
+  [APEXBOOK_ADMIN_KEY_HEADER]: TEST_ADMIN_API_KEY,
+  [APEXBOOK_SOURCE_HEADER]: "ADMIN_DASHBOARD"
+};
 
 /** Active ephemeral HTTP test server instance. */
 let server: http.Server;
@@ -54,7 +70,7 @@ let baseUrl: string;
 async function apiRequest<T>(
   urlPath: string,
   options: RequestInit = {}
-): Promise<{ status: number; body: T }> {
+): Promise<{ status: number; body: T; headers: Headers }> {
   const res = await fetch(`${baseUrl}${urlPath}`, {
     ...options,
     headers: {
@@ -63,7 +79,7 @@ async function apiRequest<T>(
     }
   });
   const body = (await res.json()) as T;
-  return { status: res.status, body };
+  return { status: res.status, body, headers: res.headers };
 }
 
 /**
@@ -257,10 +273,11 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
         `/api/appointments/${bookingRes.body.referenceCode}/status`,
         {
           method: "PATCH",
+          headers: { "X-ApexBook-Source": "OPENCLAW_BOT" },
           body: JSON.stringify({
             status: "Cancelled",
             customerPhone: "09181112233",
-            isBotRequest: true
+            source: "OPENCLAW_BOT"
           })
         }
       );
@@ -479,10 +496,11 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
       `/api/appointments/${ref}/status`,
       {
         method: "PATCH",
+        headers: { "X-ApexBook-Source": "OPENCLAW_BOT" },
         body: JSON.stringify({
           status: "Cancelled",
           customerPhone: "12345",
-          isBotRequest: true
+          source: "OPENCLAW_BOT"
         })
       }
     );
@@ -493,53 +511,351 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
       `/api/appointments/${ref}/status`,
       {
         method: "PATCH",
+        headers: { "X-ApexBook-Source": "OPENCLAW_BOT" },
         body: JSON.stringify({
           status: "NotAStatus",
           customerPhone: "12345",
-          isBotRequest: true
+          source: "OPENCLAW_BOT"
         })
       }
     );
     assert.equal(badPatchPhoneAndStatus.status, 422);
     assert.equal(badPatchPhoneAndStatus.body.error, "VALIDATION_FAILED");
 
-    // 5. Bot cannot transition to Completed (403)
-    const forbiddenStatus = await apiRequest<ApiErrorResponse>(
+    // 5. Invalid X-ApexBook-Source header and deprecated isBotRequest field rejected with 422 VALIDATION_FAILED
+    const invalidHeaderRes = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: { "X-ApexBook-Source": "UNKNOWN_CHANNEL" },
+        body: JSON.stringify({
+          status: "Cancelled",
+          customerPhone: "09175558899"
+        })
+      }
+    );
+    assert.equal(invalidHeaderRes.status, 422);
+    assert.equal(invalidHeaderRes.body.error, "VALIDATION_FAILED");
+
+    const deprecatedFlagRes = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          status: "Completed",
+          isBotRequest: true
+        })
+      }
+    );
+    assert.equal(deprecatedFlagRes.status, 422);
+    assert.equal(deprecatedFlagRes.body.error, "VALIDATION_FAILED");
+
+    // 6. Conflicting header (OPENCLAW_BOT) vs spoofed body (ADMIN_DASHBOARD) rejected with 403 FORBIDDEN
+    const spoofedSourceRes = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: { "X-ApexBook-Source": "OPENCLAW_BOT" },
+        body: JSON.stringify({
+          status: "Completed",
+          source: "ADMIN_DASHBOARD"
+        })
+      }
+    );
+    assert.equal(spoofedSourceRes.status, 403);
+    assert.equal(spoofedSourceRes.body.error, "FORBIDDEN");
+
+    // 6b. Unauthenticated callers cannot escalate by controlling `source: "ADMIN_DASHBOARD"` (401)
+    const unauthAdminBody = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          status: "Completed",
+          source: "ADMIN_DASHBOARD"
+        })
+      }
+    );
+    assert.equal(unauthAdminBody.status, 401);
+    assert.equal(unauthAdminBody.body.error, "UNAUTHORIZED");
+
+    const unauthAdminHeader = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: { [APEXBOOK_SOURCE_HEADER]: "ADMIN_DASHBOARD" },
+        body: JSON.stringify({
+          status: "Completed",
+          source: "ADMIN_DASHBOARD"
+        })
+      }
+    );
+    assert.equal(unauthAdminHeader.status, 401);
+    assert.equal(unauthAdminHeader.body.error, "UNAUTHORIZED");
+
+    // Invalid X-ApexBook-Admin-Key is rejected with 401 UNAUTHORIZED even when source is omitted
+    const wrongAdminKeyRes = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: { [APEXBOOK_ADMIN_KEY_HEADER]: "wrong-admin-key" },
+        body: JSON.stringify({
+          status: "Completed"
+        })
+      }
+    );
+    assert.equal(wrongAdminKeyRes.status, 401);
+    assert.equal(wrongAdminKeyRes.body.error, "UNAUTHORIZED");
+
+    // 6c. Unauthenticated callers omitting `source` fail closed to restricted non-admin (403)
+    const omittedSourceCompleted = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          status: "Completed"
+        })
+      }
+    );
+    assert.equal(omittedSourceCompleted.status, 403);
+    assert.equal(omittedSourceCompleted.body.error, "FORBIDDEN");
+
+    const omittedSourceCancelNoPhone = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          status: "Cancelled"
+        })
+      }
+    );
+    assert.equal(omittedSourceCancelNoPhone.status, 403);
+    assert.equal(omittedSourceCancelNoPhone.body.error, "FORBIDDEN");
+
+    // 6d. Unconfigured ADMIN_API_KEY fails closed across ALL environments (including development)
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevAdminKey = process.env.ADMIN_API_KEY;
+    try {
+      process.env.NODE_ENV = "development";
+      delete process.env.ADMIN_API_KEY;
+      const devFailClosedRes = await apiRequest<ApiErrorResponse>(
+        `/api/appointments/${ref}/status`,
+        {
+          method: "PATCH",
+          headers: ADMIN_AUTH_HEADERS,
+          body: JSON.stringify({
+            status: "Completed",
+            source: "ADMIN_DASHBOARD"
+          })
+        }
+      );
+      assert.equal(devFailClosedRes.status, 401);
+      assert.equal(devFailClosedRes.body.error, "UNAUTHORIZED");
+
+      const unconfiguredSessionRes = await apiRequest<AdminSessionStatusResponse>(
+        "/api/admin/session"
+      );
+      assert.equal(unconfiguredSessionRes.status, 200);
+      assert.equal(unconfiguredSessionRes.body.configured, false);
+      assert.equal(unconfiguredSessionRes.body.authenticated, false);
+    } finally {
+      if (prevNodeEnv === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = prevNodeEnv;
+      }
+      if (prevAdminKey === undefined) {
+        delete process.env.ADMIN_API_KEY;
+      } else {
+        process.env.ADMIN_API_KEY = prevAdminKey;
+      }
+    }
+
+    // 6e. HttpOnly admin session cookie flow (/api/admin/session) keeps ADMIN_API_KEY out of client JS
+    const initialSessionRes = await apiRequest<AdminSessionStatusResponse>("/api/admin/session");
+    assert.equal(initialSessionRes.status, 200);
+    assert.equal(initialSessionRes.body.configured, true);
+    assert.equal(initialSessionRes.body.authenticated, false);
+
+    const badSessionLogin = await apiRequest<ApiErrorResponse>("/api/admin/session", {
+      method: "POST",
+      body: JSON.stringify({ adminKey: "wrong-admin-key" })
+    });
+    assert.equal(badSessionLogin.status, 401);
+    assert.equal(badSessionLogin.body.error, "UNAUTHORIZED");
+
+    const validSessionLogin = await apiRequest<AdminSessionStatusResponse>("/api/admin/session", {
+      method: "POST",
+      body: JSON.stringify({ adminKey: TEST_ADMIN_API_KEY })
+    });
+    assert.equal(validSessionLogin.status, 200);
+    assert.equal(validSessionLogin.body.authenticated, true);
+
+    const setCookieHeader = validSessionLogin.headers.get("set-cookie") ?? "";
+    assert.ok(setCookieHeader.includes("apexbook_admin_session="), "Must issue opaque session cookie");
+    assert.ok(setCookieHeader.includes("HttpOnly"), "Admin session cookie must be HttpOnly");
+    assert.ok(setCookieHeader.includes("SameSite=Strict"), "Admin session cookie must be SameSite=Strict");
+    const sessionCookiePair = setCookieHeader.split(";")[0] ?? "";
+
+    // Authenticated cookie permits ADMIN_DASHBOARD transitions without sending X-ApexBook-Admin-Key
+    const cookieAdminComplete = await apiRequest<Appointment>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: {
+          Cookie: sessionCookiePair,
+          [APEXBOOK_SOURCE_HEADER]: "ADMIN_DASHBOARD"
+        },
+        body: JSON.stringify({
+          status: "Completed",
+          source: "ADMIN_DASHBOARD"
+        })
+      }
+    );
+    assert.equal(cookieAdminComplete.status, 200);
+    assert.equal(cookieAdminComplete.body.status, "Completed");
+
+    // Least privilege: explicit OPENCLAW_BOT channel remains restricted even when admin cookie is sent
+    const cookieWithBotSource = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: {
+          Cookie: sessionCookiePair,
+          [APEXBOOK_SOURCE_HEADER]: "OPENCLAW_BOT"
+        },
+        body: JSON.stringify({
+          status: "No-Show",
+          customerPhone: "09175558899",
+          source: "OPENCLAW_BOT"
+        })
+      }
+    );
+    assert.equal(cookieWithBotSource.status, 403);
+    assert.equal(cookieWithBotSource.body.error, "FORBIDDEN");
+
+    // Revoking the session immediately invalidates the cookie
+    const logoutRes = await apiRequest<AdminSessionStatusResponse>("/api/admin/session", {
+      method: "DELETE",
+      headers: { Cookie: sessionCookiePair }
+    });
+    assert.equal(logoutRes.status, 200);
+    assert.equal(logoutRes.body.authenticated, false);
+
+    const revokedCookieAttempt = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: {
+          Cookie: sessionCookiePair,
+          [APEXBOOK_SOURCE_HEADER]: "ADMIN_DASHBOARD"
+        },
+        body: JSON.stringify({
+          status: "Confirmed",
+          source: "ADMIN_DASHBOARD"
+        })
+      }
+    );
+    assert.equal(revokedCookieAttempt.status, 401);
+    assert.equal(revokedCookieAttempt.body.error, "UNAUTHORIZED");
+
+    // 6f. Server-to-server X-ApexBook-Admin-Key request succeeds on non-cancel transitions without customerPhone
+    const verifiedAdminComplete = await apiRequest<Appointment>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: ADMIN_AUTH_HEADERS,
+        body: JSON.stringify({
+          status: "Completed",
+          source: "ADMIN_DASHBOARD"
+        })
+      }
+    );
+    assert.equal(verifiedAdminComplete.status, 200);
+    assert.equal(verifiedAdminComplete.body.status, "Completed");
+
+    // Restore back to Confirmed via verified admin before running subsequent bot cancellation checks
+    const verifiedAdminRestore = await apiRequest<Appointment>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: ADMIN_AUTH_HEADERS,
+        body: JSON.stringify({
+          status: "Confirmed",
+          source: "ADMIN_DASHBOARD"
+        })
+      }
+    );
+    assert.equal(verifiedAdminRestore.status, 200);
+    assert.equal(verifiedAdminRestore.body.status, "Confirmed");
+
+    // 7. Bot cannot transition to Completed via body source OR header-only (403)
+    const forbiddenStatusBody = await apiRequest<ApiErrorResponse>(
       `/api/appointments/${ref}/status`,
       {
         method: "PATCH",
         body: JSON.stringify({
           status: "Completed",
           customerPhone: "09175558899",
-          isBotRequest: true
+          source: "OPENCLAW_BOT"
         })
       }
     );
-    assert.equal(forbiddenStatus.status, 403);
+    assert.equal(forbiddenStatusBody.status, 403);
 
-    // 6. Bot cannot cancel with mismatched phone (403)
+    const forbiddenStatusHeader = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: { "X-ApexBook-Source": "OPENCLAW_BOT" },
+        body: JSON.stringify({
+          status: "Completed",
+          customerPhone: "09175558899"
+        })
+      }
+    );
+    assert.equal(forbiddenStatusHeader.status, 403);
+
+    // Web self-service channel is likewise restricted to Cancelled (403)
+    const forbiddenWebStatus = await apiRequest<ApiErrorResponse>(
+      `/api/appointments/${ref}/status`,
+      {
+        method: "PATCH",
+        headers: { "X-ApexBook-Source": "WEB_PORTAL" },
+        body: JSON.stringify({
+          status: "Completed",
+          customerPhone: "09175558899",
+          source: "WEB_PORTAL"
+        })
+      }
+    );
+    assert.equal(forbiddenWebStatus.status, 403);
+
+    // 8. Bot cannot cancel with mismatched phone (403)
     const wrongPhoneCancel = await apiRequest<ApiErrorResponse>(
       `/api/appointments/${ref}/status`,
       {
         method: "PATCH",
+        headers: { "X-ApexBook-Source": "OPENCLAW_BOT" },
         body: JSON.stringify({
           status: "Cancelled",
           customerPhone: "09170000000",
-          isBotRequest: true
+          source: "OPENCLAW_BOT"
         })
       }
     );
     assert.equal(wrongPhoneCancel.status, 403);
 
-    // 7. Case-insensitive reference code cancellation with formatted phone (spaces & hyphens) succeeds (200)
+    // 9. Case-insensitive reference code cancellation with formatted phone & OPENCLAW_BOT source succeeds (200)
     const validBotCancel = await apiRequest<Appointment>(
       `/api/appointments/${ref.toLowerCase()}/status`,
       {
         method: "PATCH",
+        headers: { "X-ApexBook-Source": "OPENCLAW_BOT" },
         body: JSON.stringify({
           status: "Cancelled",
           customerPhone: " 0917 - 555 8899 ",
-          isBotRequest: true
+          source: "OPENCLAW_BOT"
         })
       }
     );
@@ -592,7 +908,8 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
       `/api/appointments/${originalRef}/status`,
       {
         method: "PATCH",
-        body: JSON.stringify({ status: "Cancelled" })
+        headers: ADMIN_AUTH_HEADERS,
+        body: JSON.stringify({ status: "Cancelled", source: "ADMIN_DASHBOARD" })
       }
     );
     assert.equal(cancelFirst.status, 200);
@@ -601,7 +918,8 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
       `/api/appointments/${originalRef}/status`,
       {
         method: "PATCH",
-        body: JSON.stringify({ status: "Confirmed" })
+        headers: ADMIN_AUTH_HEADERS,
+        body: JSON.stringify({ status: "Confirmed", source: "ADMIN_DASHBOARD" })
       }
     );
     assert.equal(restoreFree.status, 200);
@@ -610,7 +928,8 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
     // 3. Cancel again and let another customer claim the released 14:00 slot
     await apiRequest<Appointment>(`/api/appointments/${originalRef}/status`, {
       method: "PATCH",
-      body: JSON.stringify({ status: "Cancelled" })
+      headers: ADMIN_AUTH_HEADERS,
+      body: JSON.stringify({ status: "Cancelled", source: "ADMIN_DASHBOARD" })
     });
 
     const replacementBooking = await apiRequest<Appointment>("/api/appointments", {
@@ -632,7 +951,8 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
       `/api/appointments/${originalRef}/status`,
       {
         method: "PATCH",
-        body: JSON.stringify({ status: "Confirmed" })
+        headers: ADMIN_AUTH_HEADERS,
+        body: JSON.stringify({ status: "Confirmed", source: "ADMIN_DASHBOARD" })
       }
     );
     assert.equal(restoreCollision.status, 409);
@@ -642,7 +962,8 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
       `/api/appointments/${originalRef}/status`,
       {
         method: "PATCH",
-        body: JSON.stringify({ status: "Completed" })
+        headers: ADMIN_AUTH_HEADERS,
+        body: JSON.stringify({ status: "Completed", source: "ADMIN_DASHBOARD" })
       }
     );
     assert.equal(completeCollision.status, 409);
@@ -787,6 +1108,165 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
       );
     } finally {
       t.mock.timers.reset();
+    }
+  });
+
+  it("TC-08 (PR #33 Hardening): Enforces CORS allowlist, admin session edge cases, rate limits, and non-oracle 403 checks", async () => {
+    await apiRequest<DemoResetResponse>("/api/demo/reset", { method: "POST" });
+    clearAllAdminAuthRateLimits();
+
+    // 1. CORS allowlist: allowlisted origin receives credentials-enabled ACAO; untrusted origin is NOT reflected
+    const allowedOriginRes = await fetch(`${baseUrl}/api/admin/session`, {
+      headers: { Origin: "http://localhost:5173" }
+    });
+    assert.equal(allowedOriginRes.status, 200);
+    assert.equal(
+      allowedOriginRes.headers.get("access-control-allow-origin"),
+      "http://localhost:5173"
+    );
+    assert.equal(allowedOriginRes.headers.get("access-control-allow-credentials"), "true");
+
+    const untrustedOriginRes = await fetch(`${baseUrl}/api/admin/session`, {
+      headers: { Origin: "https://evil.example" }
+    });
+    assert.equal(untrustedOriginRes.status, 200);
+    assert.equal(
+      untrustedOriginRes.headers.get("access-control-allow-origin"),
+      null,
+      "Untrusted cross-origin browser requests must never receive reflected Access-Control-Allow-Origin"
+    );
+
+    // 2. Non-oracle 403: unconditionally forbidden non-admin transition on non-existent ref returns 403 (not 404)
+    const nonExistentForbidden = await apiRequest<ApiErrorResponse>(
+      "/api/appointments/APX-ZZZ/status",
+      {
+        method: "PATCH",
+        headers: { [APEXBOOK_SOURCE_HEADER]: "openclaw_bot" },
+        body: JSON.stringify({
+          status: "Completed",
+          source: " openclaw_bot "
+        })
+      }
+    );
+    assert.equal(nonExistentForbidden.status, 403);
+    assert.equal(nonExistentForbidden.body.error, "FORBIDDEN");
+
+    // Missing customerPhone on restricted cancellation of non-existent ref also fails with 403 (not 404)
+    const nonExistentNoPhone = await apiRequest<ApiErrorResponse>(
+      "/api/appointments/APX-ZZZ/status",
+      {
+        method: "PATCH",
+        body: JSON.stringify({ status: "Cancelled" })
+      }
+    );
+    assert.equal(nonExistentNoPhone.status, 403);
+    assert.equal(nonExistentNoPhone.body.error, "FORBIDDEN");
+
+    // 3. POST /api/admin/session strict validation, conflicting credential rejection, header-only login & proxy hardening
+    const unknownFieldSession = await apiRequest<ApiErrorResponse>("/api/admin/session", {
+      method: "POST",
+      body: JSON.stringify({ adminKey: TEST_ADMIN_API_KEY, unexpected: true })
+    });
+    assert.equal(unknownFieldSession.status, 422);
+    assert.equal(unknownFieldSession.body.error, "VALIDATION_FAILED");
+
+    // Conflicting body.adminKey (valid) vs X-ApexBook-Admin-Key header (invalid) must be rejected with 401
+    const conflictingCreds = await apiRequest<ApiErrorResponse>("/api/admin/session", {
+      method: "POST",
+      headers: { [APEXBOOK_ADMIN_KEY_HEADER]: "wrong-header-key" },
+      body: JSON.stringify({ adminKey: TEST_ADMIN_API_KEY })
+    });
+    assert.equal(conflictingCreds.status, 401);
+    assert.equal(conflictingCreds.body.error, "UNAUTHORIZED");
+
+    // Header-only login (no body) succeeds and ignores spoofed X-Forwarded-Proto when TRUST_PROXY is false
+    const headerOnlyLoginRes = await fetch(`${baseUrl}/api/admin/session`, {
+      method: "POST",
+      headers: {
+        [APEXBOOK_ADMIN_KEY_HEADER]: TEST_ADMIN_API_KEY,
+        "X-Forwarded-Proto": "https"
+      }
+    });
+    assert.equal(headerOnlyLoginRes.status, 200);
+    const firstSetCookie = headerOnlyLoginRes.headers.get("set-cookie") ?? "";
+    assert.ok(firstSetCookie.includes("apexbook_admin_session="));
+    assert.ok(firstSetCookie.includes("HttpOnly"));
+    assert.ok(firstSetCookie.includes("SameSite=Strict"));
+    assert.ok(
+      !firstSetCookie.includes("Secure"),
+      "Direct HTTP server with TRUST_PROXY=false must not blindly trust spoofed X-Forwarded-Proto"
+    );
+    const firstCookiePair = firstSetCookie.split(";")[0] ?? "";
+
+    // 4. Session rotation: re-authenticating with an existing cookie revokes the old cookie token
+    const rotatedLoginRes = await apiRequest<AdminSessionStatusResponse>("/api/admin/session", {
+      method: "POST",
+      headers: { Cookie: firstCookiePair },
+      body: JSON.stringify({ adminKey: TEST_ADMIN_API_KEY })
+    });
+    assert.equal(rotatedLoginRes.status, 200);
+    const secondCookiePair = (rotatedLoginRes.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    assert.notEqual(firstCookiePair, secondCookiePair);
+
+    const oldCookieCheck = await apiRequest<AdminSessionStatusResponse>("/api/admin/session", {
+      headers: { Cookie: firstCookiePair }
+    });
+    assert.equal(oldCookieCheck.body.authenticated, false, "Rotated-out session must be revoked");
+
+    const newCookieCheck = await apiRequest<AdminSessionStatusResponse>("/api/admin/session", {
+      headers: { Cookie: secondCookiePair }
+    });
+    assert.equal(newCookieCheck.body.authenticated, true, "Fresh rotated session must remain valid");
+
+    // 5. Unconfigured ADMIN_API_KEY and key rotation immediately invalidate sessions
+    const prevAdminKey = process.env.ADMIN_API_KEY;
+    try {
+      delete process.env.ADMIN_API_KEY;
+      const unconfiguredPost = await apiRequest<ApiErrorResponse>("/api/admin/session", {
+        method: "POST",
+        body: JSON.stringify({ adminKey: TEST_ADMIN_API_KEY })
+      });
+      assert.equal(unconfiguredPost.status, 401);
+      assert.equal(unconfiguredPost.body.error, "UNAUTHORIZED");
+
+      // Rotate to a new key: session minted under the old key must fail closed
+      process.env.ADMIN_API_KEY = randomBytes(24).toString("hex");
+      const rotatedKeyCheck = await apiRequest<AdminSessionStatusResponse>("/api/admin/session", {
+        headers: { Cookie: secondCookiePair }
+      });
+      assert.equal(
+        rotatedKeyCheck.body.authenticated,
+        false,
+        "Sessions minted under a previous ADMIN_API_KEY must be invalidated upon key rotation"
+      );
+    } finally {
+      if (prevAdminKey === undefined) {
+        delete process.env.ADMIN_API_KEY;
+      } else {
+        process.env.ADMIN_API_KEY = prevAdminKey;
+      }
+    }
+
+    // 6. Brute-force throttling on POST /api/admin/session returns 429 RATE_LIMITED after threshold
+    clearAllAdminAuthRateLimits();
+    try {
+      for (let attempt = 0; attempt < MAX_FAILED_ADMIN_AUTH_ATTEMPTS; attempt++) {
+        const failedAttempt = await apiRequest<ApiErrorResponse>("/api/admin/session", {
+          method: "POST",
+          body: JSON.stringify({ adminKey: `invalid-guess-${attempt}` })
+        });
+        assert.equal(failedAttempt.status, 401);
+      }
+
+      const rateLimitedRes = await apiRequest<ApiErrorResponse>("/api/admin/session", {
+        method: "POST",
+        body: JSON.stringify({ adminKey: TEST_ADMIN_API_KEY })
+      });
+      assert.equal(rateLimitedRes.status, 429);
+      assert.equal(rateLimitedRes.body.error, "RATE_LIMITED");
+      assert.ok(rateLimitedRes.headers.get("retry-after"), "429 response must include Retry-After");
+    } finally {
+      clearAllAdminAuthRateLimits();
     }
   });
 });

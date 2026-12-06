@@ -47,6 +47,7 @@ import {
   processOpenClawMessage,
   type OpenClawConversationState
 } from "../client/src/components/ChatSimulator/openclawEngine.ts";
+import { buildApiUrl } from "../client/src/api/client.ts";
 
 /** Absolute path to the `openclaw/` directory for manifest & prompt loading. */
 const OPENCLAW_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -648,6 +649,21 @@ describe("OpenClaw Skill Manifest, System Prompt & End-to-End Integration", () =
       assert.ok(
         ineligibleTurn.text.includes("Qualified specialists"),
         "Ineligible specialist reply must suggest qualified specialists"
+      );
+
+      // 9. Regression check: client buildApiUrl resolves same-origin fallback, trailing slashes, and trailing /api cleanly
+      assert.equal(buildApiUrl("/api/catalog", ""), "/api/catalog");
+      assert.equal(
+        buildApiUrl("/api/catalog", "http://localhost:3001"),
+        "http://localhost:3001/api/catalog"
+      );
+      assert.equal(
+        buildApiUrl("/api/events", "http://localhost:3001///"),
+        "http://localhost:3001/api/events"
+      );
+      assert.equal(
+        buildApiUrl("/api/admin/session", "http://localhost:3001/api/"),
+        "http://localhost:3001/api/admin/session"
       );
     } finally {
       globalThis.fetch = originalFetch;

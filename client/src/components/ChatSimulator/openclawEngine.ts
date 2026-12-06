@@ -327,7 +327,7 @@ export async function processOpenClawMessage(
           ? await lookupAppointment(refCode, phone)
           : await updateAppointmentStatus(refCode, "Cancelled", {
               customerPhone: phone,
-              isBotRequest: true
+              source: "OPENCLAW_BOT"
             });
 
       traces.push({
