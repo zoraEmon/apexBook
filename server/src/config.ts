@@ -28,6 +28,30 @@ export function getAdminApiKey(): string {
 }
 
 /**
+ * Parses the optional `TRUST_PROXY` environment variable into an Express `trust proxy` setting.
+ *
+ * Security invariant: Defaults to `false` so direct HTTP clients cannot spoof
+ * `X-Forwarded-Proto` or `X-Forwarded-For` headers unless deployed behind a trusted reverse proxy.
+ * Supports `"true"`, `"false"`, non-negative hop counts (e.g., `"1"`), or proxy subnet strings.
+ *
+ * @param {string | undefined} rawValue - Raw `process.env.TRUST_PROXY` string.
+ * @returns {boolean | number | string} Express-compatible `trust proxy` setting.
+ */
+export function parseTrustProxy(rawValue: string | undefined): boolean | number | string {
+  const normalized = rawValue?.trim();
+  if (!normalized || normalized.toLowerCase() === "false" || normalized === "0") {
+    return false;
+  }
+  if (normalized.toLowerCase() === "true") {
+    return true;
+  }
+  if (/^\d+$/.test(normalized)) {
+    return parseInt(normalized, 10);
+  }
+  return normalized;
+}
+
+/**
  * Immutable runtime configuration object for the Express API server.
  */
 export const CONFIG = {
@@ -37,6 +61,8 @@ export const CONFIG = {
   NODE_ENV: process.env.NODE_ENV || "development",
   /** Allowed browser origin(s) for CORS (comma-separated; default: http://localhost:5173). */
   CLIENT_ORIGIN: process.env.CLIENT_ORIGIN || "http://localhost:5173",
+  /** Express `trust proxy` setting (default: false; enable only behind a trusted reverse proxy). */
+  TRUST_PROXY: parseTrustProxy(process.env.TRUST_PROXY),
   /** Filesystem path to the SQLite database file. */
   DATABASE_PATH: process.env.DATABASE_PATH || path.resolve(process.cwd(), "data/apexbook.db"),
   /** Authoritative business timezone (`Asia/Manila`, UTC+8). */

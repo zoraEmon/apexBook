@@ -398,6 +398,14 @@ export function AdminView({
         services={services}
         specialists={specialists}
         updatingRef={updatingRef}
+        actionsDisabled={!isAdminAuthenticated || isSessionLoading}
+        actionsDisabledReason={
+          isSessionLoading
+            ? "Checking admin session status..."
+            : !isAdminConfigured
+              ? "Admin actions are disabled because ADMIN_API_KEY is not configured on the server."
+              : "Unlock the Admin Session above to change appointment statuses."
+        }
         onUpdateStatus={handleUpdateStatus}
       />
     </div>

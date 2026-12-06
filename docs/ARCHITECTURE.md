@@ -395,7 +395,7 @@ sequenceDiagram
 
 #### 6. Admin Session Management
 * **`GET /api/admin/session`** — Returns `{ "authenticated": boolean, "configured": boolean }` without exposing `ADMIN_API_KEY`.
-* **`POST /api/admin/session`** — Verifies `{ "adminKey": string }` (or `X-ApexBook-Admin-Key`) in constant time against server `ADMIN_API_KEY` and sets an `HttpOnly; SameSite=Strict; Path=/api` session cookie (`401 UNAUTHORIZED` if invalid or unconfigured).
+* **`POST /api/admin/session`** — Verifies `{ "adminKey": string }` and/or `X-ApexBook-Admin-Key` in constant time against server `ADMIN_API_KEY` (with brute-force throttling returning `429 RATE_LIMITED`), rotates any prior session, and sets an `HttpOnly; SameSite=Strict; Path=/api` session cookie (`401 UNAUTHORIZED` if invalid, conflicting, or unconfigured).
 * **`DELETE /api/admin/session`** — Revokes the server-side admin session and clears the cookie.
 
 #### 7. Demo Reset

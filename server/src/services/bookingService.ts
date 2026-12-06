@@ -361,6 +361,28 @@ export class BookingService {
     customerPhone?: string,
     source: StatusUpdateSource = "WEB_PORTAL"
   ): Promise<Appointment> {
+    // Derive channel permissions before acquiring the DB lock or probing reference existence (SRS §4.5).
+    // Unconditionally forbidden non-admin transitions (non-Cancelled or missing phone) return 403
+    // immediately so callers cannot use 404 vs 403 as a booking reference-code existence oracle.
+    const isRestrictedChannel = source !== "ADMIN_DASHBOARD";
+    const sanitizedPhone = customerPhone ? normalizePhilippinePhone(customerPhone) : "";
+    if (isRestrictedChannel) {
+      if (newStatus !== "Cancelled") {
+        throw new BookingServiceError(
+          403,
+          "FORBIDDEN",
+          `${source} requests may only perform cancellation transitions.`
+        );
+      }
+      if (!sanitizedPhone) {
+        throw new BookingServiceError(
+          403,
+          "FORBIDDEN",
+          "Customer phone verification failed."
+        );
+      }
+    }
+
     return await bookingMutex.runExclusive(async () => {
       const db = getDatabase();
       const normalizedRef = referenceCode.trim().toUpperCase();
@@ -378,24 +400,13 @@ export class BookingService {
           );
         }
 
-        // Derive permissions from caller channel rather than a client boolean flag (SRS §4.5)
-        const isRestrictedChannel = source !== "ADMIN_DASHBOARD";
-        if (isRestrictedChannel) {
-          if (newStatus !== "Cancelled") {
-            throw new BookingServiceError(
-              403,
-              "FORBIDDEN",
-              `${source} requests may only perform cancellation transitions.`
-            );
-          }
-          const sanitizedPhone = customerPhone ? normalizePhilippinePhone(customerPhone) : "";
-          if (!sanitizedPhone || row.customer_phone !== sanitizedPhone) {
-            throw new BookingServiceError(
-              403,
-              "FORBIDDEN",
-              "Customer phone verification failed."
-            );
-          }
+        // Enforce phone ownership match against the persisted appointment record for non-admin channels
+        if (isRestrictedChannel && row.customer_phone !== sanitizedPhone) {
+          throw new BookingServiceError(
+            403,
+            "FORBIDDEN",
+            "Customer phone verification failed."
+          );
         }
 
         // Prevent double-booking when reactivating an inactive appointment (Cancelled/No-Show -> Confirmed/Completed)

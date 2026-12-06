@@ -60,6 +60,15 @@ const createAppointmentSchema = z.object({
 });
 
 /**
+ * Reusable Zod schema normalizing caller channel values (trim + uppercase) before validating
+ * against `STATUS_UPDATE_SOURCES`, keeping `body.source` consistent with `X-ApexBook-Source`.
+ */
+const normalizedStatusSourceSchema = z
+  .string()
+  .transform((val) => val.trim().toUpperCase())
+  .pipe(z.enum(STATUS_UPDATE_SOURCES));
+
+/**
  * Zod validation schema for PATCH /api/appointments/:referenceCode/status request bodies.
  * Normalizes and validates `customerPhone` and optional `source` channel (SRS §4.5).
  * Uses `.strict()` so removed/unknown fields (such as legacy `isBotRequest`) are rejected
@@ -69,7 +78,7 @@ const updateStatusSchema = z
   .object({
     status: z.enum(["Confirmed", "Completed", "No-Show", "Cancelled"]),
     customerPhone: normalizedPhPhoneSchema.optional(),
-    source: z.enum(STATUS_UPDATE_SOURCES).optional()
+    source: normalizedStatusSourceSchema.optional()
   })
   .strict();
 

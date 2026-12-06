@@ -22,25 +22,52 @@ import {
 } from "@apexbook/shared";
 
 /**
+ * Normalizes a raw API base URL by trimming whitespace and stripping trailing slashes.
+ *
+ * @param {string | undefined} rawBaseUrl - Raw `VITE_API_URL` value.
+ * @returns {string} Normalized base URL without trailing slashes (or empty string when unset).
+ */
+function normalizeApiBaseUrl(rawBaseUrl: string | undefined): string {
+  return (rawBaseUrl ?? "").trim().replace(/\/+$/, "");
+}
+
+/**
  * Resolves the optional API base URL from Vite's public `VITE_API_URL` environment variable
  * (e.g., `http://localhost:3001` in Docker Compose setups), falling back to same-origin relative
  * `/api/...` paths when unset. Safely guards `import.meta.env` for non-Vite Node test runtimes.
  */
 const viteEnv = import.meta.env as ImportMetaEnv | undefined;
-const API_BASE_URL: string = (viteEnv?.VITE_API_URL ?? "").trim().replace(/\/+$/, "");
+const API_BASE_URL: string = normalizeApiBaseUrl(viteEnv?.VITE_API_URL);
 
 /**
  * Resolves a relative `/api/...` endpoint path against `VITE_API_URL` when configured,
  * or returns the relative same-origin path unchanged when `VITE_API_URL` is unset.
  *
+ * Deduplicates an accidental `/api` suffix on `baseUrl` when `path` already starts with `/api`
+ * (e.g., `VITE_API_URL=http://localhost:3001/api` + `/api/catalog` -> `http://localhost:3001/api/catalog`).
+ *
  * @param {string} path - Relative API endpoint path (e.g., "/api/catalog").
+ * @param {string} [baseUrlOverride] - Optional explicit base URL override (primarily for unit tests).
  * @returns {string} Resolved URL suitable for `fetch` or `EventSource`.
  */
-export function buildApiUrl(path: string): string {
-  if (!API_BASE_URL) {
+export function buildApiUrl(path: string, baseUrlOverride?: string): string {
+  const effectiveBase =
+    baseUrlOverride !== undefined ? normalizeApiBaseUrl(baseUrlOverride) : API_BASE_URL;
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+
+  if (!effectiveBase) {
     return path;
   }
-  return path.startsWith("/") ? `${API_BASE_URL}${path}` : `${API_BASE_URL}/${path}`;
+
+  // Avoid doubling `/api/api/...` if an operator configured VITE_API_URL with a trailing `/api`
+  if (
+    effectiveBase.endsWith("/api") &&
+    (normalizedPath === "/api" || normalizedPath.startsWith("/api/"))
+  ) {
+    return `${effectiveBase.slice(0, -4)}${normalizedPath}`;
+  }
+
+  return `${effectiveBase}${normalizedPath}`;
 }
 
 /**
@@ -99,6 +126,10 @@ async function parseJsonSafely<T>(res: Response): Promise<T | ApiErrorResponse> 
 /**
  * Internal helper executing a JSON fetch call and throwing a structured ApiError on failure.
  *
+ * Uses `new Headers(init?.headers)` so `Headers` instances, tuples, and plain records all merge
+ * cleanly, and only attaches `Content-Type: application/json` when a request body is present so
+ * cross-origin `GET` / `DELETE` calls (e.g., via `VITE_API_URL`) avoid unnecessary CORS preflights.
+ *
  * @template T Expected JSON response type.
  * @param {string} url - Relative `/api/...` endpoint path.
  * @param {RequestInit} [init] - Optional fetch configuration.
@@ -106,13 +137,15 @@ async function parseJsonSafely<T>(res: Response): Promise<T | ApiErrorResponse> 
  * @throws {ApiError} When response.ok is false.
  */
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body !== undefined && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
   const res = await fetch(buildApiUrl(url), {
     credentials: "include",
     ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers || {})
-    }
+    headers
   });
 
   const body = await parseJsonSafely<T>(res);

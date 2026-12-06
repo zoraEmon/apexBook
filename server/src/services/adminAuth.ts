@@ -19,6 +19,15 @@ export const ADMIN_SESSION_COOKIE_NAME = "apexbook_admin_session";
 /** Default admin session lifetime in seconds (8 hours). */
 export const ADMIN_SESSION_TTL_SECONDS = 8 * 60 * 60;
 
+/** Upper bound on concurrent active in-memory admin sessions to prevent unbounded heap growth. */
+export const MAX_ACTIVE_SESSIONS = 200;
+
+/** Sliding window duration (15 minutes) for failed admin login brute-force throttling. */
+export const ADMIN_AUTH_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+
+/** Maximum failed admin session login attempts allowed per client IP within the sliding window. */
+export const MAX_FAILED_ADMIN_AUTH_ATTEMPTS = 15;
+
 /**
  * Structured authentication result returned by {@link authenticateAdminRequest}.
  */
@@ -33,19 +42,38 @@ export interface AdminAuthResult {
 }
 
 /**
- * In-memory store mapping SHA-256 hashes of active session tokens to their UTC expiration
- * timestamp in epoch milliseconds. Storing hashes avoids keeping raw bearer tokens in heap maps.
+ * In-memory metadata stored for an active server-side admin session.
  */
-const activeSessions = new Map<string, number>();
+interface AdminSessionRecord {
+  /** UTC epoch timestamp in milliseconds when this session expires. */
+  expiresAt: number;
+  /**
+   * SHA-256 fingerprint of the active `ADMIN_API_KEY` at mint time.
+   * Ensures rotating `ADMIN_API_KEY` immediately invalidates previously issued sessions.
+   */
+  keyFingerprint: string;
+}
 
 /**
- * Computes the hex-encoded SHA-256 digest of a raw session token.
- *
- * @param {string} rawToken - Opaque hex session token from cookie or newly generated.
- * @returns {string} SHA-256 hex digest used as the session store key.
+ * In-memory store mapping SHA-256 hashes of active session tokens to their session metadata.
+ * Storing hashes avoids keeping raw bearer tokens in heap maps.
  */
-function hashSessionToken(rawToken: string): string {
-  return createHash("sha256").update(rawToken, "utf8").digest("hex");
+const activeSessions = new Map<string, AdminSessionRecord>();
+
+/**
+ * In-memory sliding-window tracker mapping client IP strings to UTC epoch timestamps (ms)
+ * of recent failed admin authentication attempts.
+ */
+const failedAuthAttempts = new Map<string, number[]>();
+
+/**
+ * Computes the hex-encoded SHA-256 digest of a raw token or secret for map keys and fingerprints.
+ *
+ * @param {string} rawValue - Raw string to hash (session token or active `ADMIN_API_KEY`).
+ * @returns {string} SHA-256 hex digest.
+ */
+function hashSecretValue(rawValue: string): string {
+  return createHash("sha256").update(rawValue, "utf8").digest("hex");
 }
 
 /**
@@ -54,11 +82,79 @@ function hashSessionToken(rawToken: string): string {
  * @param {number} nowMs - Current epoch timestamp in milliseconds.
  */
 function pruneExpiredSessions(nowMs: number): void {
-  for (const [tokenHash, expiresAt] of activeSessions.entries()) {
-    if (expiresAt <= nowMs) {
+  for (const [tokenHash, record] of activeSessions.entries()) {
+    if (record.expiresAt <= nowMs) {
       activeSessions.delete(tokenHash);
     }
   }
+}
+
+/**
+ * Evaluates whether the caller's IP has exceeded the failed admin authentication threshold
+ * within the sliding window (`ADMIN_AUTH_RATE_LIMIT_WINDOW_MS`).
+ *
+ * @param {string} clientKey - Normalized client identifier (typically `req.ip`).
+ * @param {number} [nowMs=Date.now()] - Current epoch timestamp in milliseconds.
+ * @returns {{ limited: boolean; retryAfterSeconds: number }} Throttle status and retry guidance.
+ */
+export function checkAdminAuthRateLimit(
+  clientKey: string,
+  nowMs: number = Date.now()
+): { limited: boolean; retryAfterSeconds: number } {
+  const windowStart = nowMs - ADMIN_AUTH_RATE_LIMIT_WINDOW_MS;
+  const recentAttempts = (failedAuthAttempts.get(clientKey) ?? []).filter(
+    (timestamp) => timestamp > windowStart
+  );
+
+  // Clean up stale buckets so idle clients do not accumulate memory
+  if (recentAttempts.length === 0) {
+    failedAuthAttempts.delete(clientKey);
+    return { limited: false, retryAfterSeconds: 0 };
+  }
+
+  failedAuthAttempts.set(clientKey, recentAttempts);
+
+  if (recentAttempts.length >= MAX_FAILED_ADMIN_AUTH_ATTEMPTS) {
+    const oldestInWindow = recentAttempts[0];
+    const retryAfterMs = Math.max(1000, oldestInWindow + ADMIN_AUTH_RATE_LIMIT_WINDOW_MS - nowMs);
+    return {
+      limited: true,
+      retryAfterSeconds: Math.ceil(retryAfterMs / 1000)
+    };
+  }
+
+  return { limited: false, retryAfterSeconds: 0 };
+}
+
+/**
+ * Records a failed admin authentication attempt for the given client identifier.
+ *
+ * @param {string} clientKey - Normalized client identifier (typically `req.ip`).
+ * @param {number} [nowMs=Date.now()] - Current epoch timestamp in milliseconds.
+ */
+export function recordFailedAdminAuthAttempt(clientKey: string, nowMs: number = Date.now()): void {
+  const windowStart = nowMs - ADMIN_AUTH_RATE_LIMIT_WINDOW_MS;
+  const recentAttempts = (failedAuthAttempts.get(clientKey) ?? []).filter(
+    (timestamp) => timestamp > windowStart
+  );
+  recentAttempts.push(nowMs);
+  failedAuthAttempts.set(clientKey, recentAttempts);
+}
+
+/**
+ * Clears recorded failed authentication attempts for a client identifier (called on valid login).
+ *
+ * @param {string} clientKey - Normalized client identifier (typically `req.ip`).
+ */
+export function clearFailedAdminAuthAttempts(clientKey: string): void {
+  failedAuthAttempts.delete(clientKey);
+}
+
+/**
+ * Clears all in-memory admin authentication rate-limit buckets (used for clean test isolation).
+ */
+export function clearAllAdminAuthRateLimits(): void {
+  failedAuthAttempts.clear();
 }
 
 /**
@@ -123,17 +219,37 @@ export function verifyAdminApiKey(candidateKey: string | undefined): boolean {
 }
 
 /**
- * Creates and persists a new cryptographically random admin session token.
+ * Creates and persists a new cryptographically random admin session token bound to the
+ * currently provisioned `ADMIN_API_KEY` fingerprint. Enforces `MAX_ACTIVE_SESSIONS` by
+ * evicting expired sessions first and then the oldest entry if still at capacity.
  *
  * @returns {{ token: string; maxAgeSeconds: number }} Raw opaque token (for `HttpOnly` cookie) and TTL.
+ * @throws {Error} If `ADMIN_API_KEY` is not provisioned on the server.
  */
 export function createAdminSession(): { token: string; maxAgeSeconds: number } {
+  const activeKey = getAdminApiKey();
+  if (!activeKey) {
+    throw new Error("Cannot create admin session when ADMIN_API_KEY is unconfigured.");
+  }
+
   const nowMs = Date.now();
   pruneExpiredSessions(nowMs);
 
+  // Enforce bounded session map capacity by evicting the oldest active session when full
+  while (activeSessions.size >= MAX_ACTIVE_SESSIONS) {
+    const oldestHash = activeSessions.keys().next().value;
+    if (!oldestHash) {
+      break;
+    }
+    activeSessions.delete(oldestHash);
+  }
+
   const token = randomBytes(32).toString("hex");
-  const tokenHash = hashSessionToken(token);
-  activeSessions.set(tokenHash, nowMs + ADMIN_SESSION_TTL_SECONDS * 1000);
+  const tokenHash = hashSecretValue(token);
+  activeSessions.set(tokenHash, {
+    expiresAt: nowMs + ADMIN_SESSION_TTL_SECONDS * 1000,
+    keyFingerprint: hashSecretValue(activeKey)
+  });
 
   return {
     token,
@@ -142,15 +258,17 @@ export function createAdminSession(): { token: string; maxAgeSeconds: number } {
 }
 
 /**
- * Validates whether a raw `Cookie` header contains an active, non-expired admin session token.
- * Also fails closed if `ADMIN_API_KEY` has been removed from the server environment.
+ * Validates whether a raw `Cookie` header contains an active, non-expired admin session token
+ * bound to the currently provisioned `ADMIN_API_KEY`.
+ * Fails closed immediately if `ADMIN_API_KEY` has been removed or rotated.
  *
  * @param {string | undefined} cookieHeader - Raw `req.headers.cookie` value.
  * @returns {boolean} True when the session cookie maps to a live server-side admin session.
  */
 export function hasValidAdminSessionCookie(cookieHeader: string | undefined): boolean {
   // Fail closed immediately if the server no longer has an admin secret provisioned
-  if (!getAdminApiKey()) {
+  const activeKey = getAdminApiKey();
+  if (!activeKey) {
     return false;
   }
 
@@ -159,13 +277,20 @@ export function hasValidAdminSessionCookie(cookieHeader: string | undefined): bo
     return false;
   }
 
-  const tokenHash = hashSessionToken(rawToken);
-  const expiresAt = activeSessions.get(tokenHash);
-  if (expiresAt === undefined) {
+  const tokenHash = hashSecretValue(rawToken);
+  const record = activeSessions.get(tokenHash);
+  if (record === undefined) {
     return false;
   }
 
-  if (expiresAt <= Date.now()) {
+  if (record.expiresAt <= Date.now()) {
+    activeSessions.delete(tokenHash);
+    return false;
+  }
+
+  // Immediately invalidate sessions minted under a prior ADMIN_API_KEY after key rotation
+  const currentKeyFingerprint = hashSecretValue(activeKey);
+  if (record.keyFingerprint !== currentKeyFingerprint) {
     activeSessions.delete(tokenHash);
     return false;
   }
@@ -183,7 +308,7 @@ export function revokeAdminSessionCookie(cookieHeader: string | undefined): void
   if (!rawToken) {
     return;
   }
-  activeSessions.delete(hashSessionToken(rawToken));
+  activeSessions.delete(hashSecretValue(rawToken));
 }
 
 /**

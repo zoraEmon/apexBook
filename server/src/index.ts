@@ -30,6 +30,10 @@ import { adminRouter } from "./routes/admin.js";
 export function createApp(): Express {
   const app = express();
 
+  // Only trust reverse-proxy headers (X-Forwarded-Proto / X-Forwarded-For) when explicitly enabled
+  // via TRUST_PROXY so direct clients cannot spoof TLS status or rate-limit source IPs.
+  app.set("trust proxy", CONFIG.TRUST_PROXY);
+
   // Parse explicit allowed browser origins from CONFIG.CLIENT_ORIGIN (comma-separated).
   // Never reflect arbitrary `Origin` headers with `credentials: true` to protect HttpOnly admin cookies.
   const allowedOrigins = new Set(

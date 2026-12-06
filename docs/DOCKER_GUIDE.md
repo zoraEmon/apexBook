@@ -29,8 +29,8 @@ flowchart TD
         end
     end
 
-    Browser -->|HTTP Traffic| ClientContainer
-    ClientContainer -->|Proxy /api Requests| ServerContainer
+    Browser -->|UI Assets :5173| ClientContainer
+    Browser -->|API & SSE :3001 via VITE_API_URL| ServerContainer
     NodeAPI --> SQLiteEngine
     SQLiteEngine -->|Volume Mount: /app/server/data| HostData
 ```

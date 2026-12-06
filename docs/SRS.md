@@ -166,7 +166,7 @@ Retrieves booking details for status checks. When queried via OpenClaw, requires
 ### 4.5.1 `GET / POST / DELETE /api/admin/session`
 Manages server-side opaque `HttpOnly; SameSite=Strict` admin sessions for the Web Portal AdminView without exposing `ADMIN_API_KEY` to browser JavaScript:
 * `GET /api/admin/session` — Returns `{ "authenticated": boolean, "configured": boolean }` (`200 OK`).
-* `POST /api/admin/session` — Accepts `{ "adminKey": string }` (or `X-ApexBook-Admin-Key`), verifies against `process.env.ADMIN_API_KEY` in constant time, and sets an `HttpOnly; SameSite=Strict; Path=/api` session cookie (`200 OK`, or `401 UNAUTHORIZED` on missing/invalid/unconfigured key).
+* `POST /api/admin/session` — Accepts `{ "adminKey": string }` and/or `X-ApexBook-Admin-Key` (when both are sent, both must match), verifies against `process.env.ADMIN_API_KEY` in constant time with sliding-window brute-force throttling (`429 RATE_LIMITED`), rotates any prior session, and sets an `HttpOnly; SameSite=Strict; Path=/api` session cookie (`200 OK`, or `401 UNAUTHORIZED` on missing/invalid/conflicting/unconfigured key).
 * `DELETE /api/admin/session` — Revokes the server-side session token and expires the cookie (`200 OK`).
 
 ### 4.6 `POST /api/demo/reset`

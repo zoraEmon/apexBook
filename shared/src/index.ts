@@ -324,6 +324,7 @@ export type ApiErrorCode =
   | "NOT_FOUND"
   | "UNAUTHORIZED"
   | "FORBIDDEN"
+  | "RATE_LIMITED"
   | "RESET_FAILED"
   | "INTERNAL_ERROR";
 

@@ -15,7 +15,10 @@ import { getAdminApiKey } from "../config.js";
 import {
   ADMIN_SESSION_COOKIE_NAME,
   authenticateAdminRequest,
+  checkAdminAuthRateLimit,
+  clearFailedAdminAuthAttempts,
   createAdminSession,
+  recordFailedAdminAuthAttempt,
   revokeAdminSessionCookie,
   verifyAdminApiKey
 } from "../services/adminAuth.js";
@@ -34,18 +37,27 @@ const createSessionSchema = z
   .strict();
 
 /**
- * Determines whether the `Secure` attribute should be set on admin session cookies
- * based on direct TLS termination (`req.secure`) or reverse-proxy `X-Forwarded-Proto`.
+ * Determines whether the `Secure` attribute should be set on admin session cookies.
+ *
+ * Security invariant: Relies strictly on Express's `req.secure`, which evaluates direct TLS
+ * connections and only honors `X-Forwarded-Proto` when `TRUST_PROXY` is explicitly configured
+ * on the Express app (`app.set("trust proxy", CONFIG.TRUST_PROXY)`).
  *
  * @param {Request} req - Incoming Express request.
- * @returns {boolean} True when the request arrived over HTTPS.
+ * @returns {boolean} True when the request arrived over a trusted HTTPS connection.
  */
 function shouldUseSecureCookie(req: Request): boolean {
-  const forwardedProto = req.headers["x-forwarded-proto"];
-  const isForwardedHttps =
-    typeof forwardedProto === "string" &&
-    forwardedProto.split(",")[0]?.trim().toLowerCase() === "https";
-  return req.secure || isForwardedHttps;
+  return Boolean(req.secure);
+}
+
+/**
+ * Resolves a normalized client identifier for brute-force rate limiting on `/api/admin/session`.
+ *
+ * @param {Request} req - Incoming Express request.
+ * @returns {string} Client IP address resolved via Express `trust proxy` configuration.
+ */
+function getClientRateLimitKey(req: Request): string {
+  return req.ip || req.socket.remoteAddress || "unknown";
 }
 
 /**
@@ -103,6 +115,17 @@ adminRouter.post("/session", (req, res) => {
     });
   }
 
+  // Enforce brute-force sliding-window throttling before verifying credentials
+  const clientKey = getClientRateLimitKey(req);
+  const rateLimit = checkAdminAuthRateLimit(clientKey);
+  if (rateLimit.limited) {
+    res.setHeader("Retry-After", String(rateLimit.retryAfterSeconds));
+    return res.status(429).json({
+      error: "RATE_LIMITED",
+      message: "Too many failed admin authentication attempts. Please try again later."
+    });
+  }
+
   // Validate optional JSON body strictly so unexpected fields are rejected with 422
   const parseResult = createSessionSchema.safeParse(req.body ?? {});
   if (!parseResult.success) {
@@ -115,22 +138,34 @@ adminRouter.post("/session", (req, res) => {
 
   const rawHeaderKey = req.headers[APEXBOOK_ADMIN_KEY_HEADER];
   if (rawHeaderKey !== undefined && typeof rawHeaderKey !== "string") {
+    recordFailedAdminAuthAttempt(clientKey);
     return res.status(401).json({
       error: "UNAUTHORIZED",
       message: "Invalid admin credentials."
     });
   }
 
-  // Accept credential from JSON body (`adminKey`) or `X-ApexBook-Admin-Key` header
-  const candidateKey = parseResult.data.adminKey ?? rawHeaderKey;
-  if (!verifyAdminApiKey(candidateKey)) {
+  // Verify credentials from JSON body (`adminKey`) and/or `X-ApexBook-Admin-Key` header.
+  // When BOTH are supplied, BOTH must independently match ADMIN_API_KEY in constant time
+  // so conflicting or invalid headers are never silently ignored.
+  const bodyKey = parseResult.data.adminKey;
+  const hasBodyKey = bodyKey !== undefined;
+  const hasHeaderKey = rawHeaderKey !== undefined;
+  const isValidCredentials =
+    (hasBodyKey || hasHeaderKey) &&
+    (!hasBodyKey || verifyAdminApiKey(bodyKey)) &&
+    (!hasHeaderKey || verifyAdminApiKey(rawHeaderKey));
+
+  if (!isValidCredentials) {
+    recordFailedAdminAuthAttempt(clientKey);
     return res.status(401).json({
       error: "UNAUTHORIZED",
       message: "Invalid admin credentials."
     });
   }
 
-  // Rotate any prior session token and mint a fresh opaque HttpOnly session cookie
+  // Reset failed-attempt counter on valid login, rotate any prior session token, and mint cookie
+  clearFailedAdminAuthAttempts(clientKey);
   revokeAdminSessionCookie(req.headers.cookie);
   const { token, maxAgeSeconds } = createAdminSession();
   res.setHeader(

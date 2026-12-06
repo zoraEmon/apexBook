@@ -42,6 +42,10 @@ process.env.ADMIN_API_KEY = TEST_ADMIN_API_KEY;
 import { createApp } from "../index.js";
 import { closeDatabase } from "../db/database.js";
 import { getManilaDateString } from "../db/seeder.js";
+import {
+  clearAllAdminAuthRateLimits,
+  MAX_FAILED_ADMIN_AUTH_ATTEMPTS
+} from "../services/adminAuth.js";
 
 /** Reusable server-verified admin headers for authenticated Admin Dashboard test requests. */
 const ADMIN_AUTH_HEADERS: Record<string, string> = {
@@ -1104,6 +1108,165 @@ describe("ApexBook Verification Matrix (TC-01 through TC-07)", () => {
       );
     } finally {
       t.mock.timers.reset();
+    }
+  });
+
+  it("TC-08 (PR #33 Hardening): Enforces CORS allowlist, admin session edge cases, rate limits, and non-oracle 403 checks", async () => {
+    await apiRequest<DemoResetResponse>("/api/demo/reset", { method: "POST" });
+    clearAllAdminAuthRateLimits();
+
+    // 1. CORS allowlist: allowlisted origin receives credentials-enabled ACAO; untrusted origin is NOT reflected
+    const allowedOriginRes = await fetch(`${baseUrl}/api/admin/session`, {
+      headers: { Origin: "http://localhost:5173" }
+    });
+    assert.equal(allowedOriginRes.status, 200);
+    assert.equal(
+      allowedOriginRes.headers.get("access-control-allow-origin"),
+      "http://localhost:5173"
+    );
+    assert.equal(allowedOriginRes.headers.get("access-control-allow-credentials"), "true");
+
+    const untrustedOriginRes = await fetch(`${baseUrl}/api/admin/session`, {
+      headers: { Origin: "https://evil.example" }
+    });
+    assert.equal(untrustedOriginRes.status, 200);
+    assert.equal(
+      untrustedOriginRes.headers.get("access-control-allow-origin"),
+      null,
+      "Untrusted cross-origin browser requests must never receive reflected Access-Control-Allow-Origin"
+    );
+
+    // 2. Non-oracle 403: unconditionally forbidden non-admin transition on non-existent ref returns 403 (not 404)
+    const nonExistentForbidden = await apiRequest<ApiErrorResponse>(
+      "/api/appointments/APX-ZZZ/status",
+      {
+        method: "PATCH",
+        headers: { [APEXBOOK_SOURCE_HEADER]: "openclaw_bot" },
+        body: JSON.stringify({
+          status: "Completed",
+          source: " openclaw_bot "
+        })
+      }
+    );
+    assert.equal(nonExistentForbidden.status, 403);
+    assert.equal(nonExistentForbidden.body.error, "FORBIDDEN");
+
+    // Missing customerPhone on restricted cancellation of non-existent ref also fails with 403 (not 404)
+    const nonExistentNoPhone = await apiRequest<ApiErrorResponse>(
+      "/api/appointments/APX-ZZZ/status",
+      {
+        method: "PATCH",
+        body: JSON.stringify({ status: "Cancelled" })
+      }
+    );
+    assert.equal(nonExistentNoPhone.status, 403);
+    assert.equal(nonExistentNoPhone.body.error, "FORBIDDEN");
+
+    // 3. POST /api/admin/session strict validation, conflicting credential rejection, header-only login & proxy hardening
+    const unknownFieldSession = await apiRequest<ApiErrorResponse>("/api/admin/session", {
+      method: "POST",
+      body: JSON.stringify({ adminKey: TEST_ADMIN_API_KEY, unexpected: true })
+    });
+    assert.equal(unknownFieldSession.status, 422);
+    assert.equal(unknownFieldSession.body.error, "VALIDATION_FAILED");
+
+    // Conflicting body.adminKey (valid) vs X-ApexBook-Admin-Key header (invalid) must be rejected with 401
+    const conflictingCreds = await apiRequest<ApiErrorResponse>("/api/admin/session", {
+      method: "POST",
+      headers: { [APEXBOOK_ADMIN_KEY_HEADER]: "wrong-header-key" },
+      body: JSON.stringify({ adminKey: TEST_ADMIN_API_KEY })
+    });
+    assert.equal(conflictingCreds.status, 401);
+    assert.equal(conflictingCreds.body.error, "UNAUTHORIZED");
+
+    // Header-only login (no body) succeeds and ignores spoofed X-Forwarded-Proto when TRUST_PROXY is false
+    const headerOnlyLoginRes = await fetch(`${baseUrl}/api/admin/session`, {
+      method: "POST",
+      headers: {
+        [APEXBOOK_ADMIN_KEY_HEADER]: TEST_ADMIN_API_KEY,
+        "X-Forwarded-Proto": "https"
+      }
+    });
+    assert.equal(headerOnlyLoginRes.status, 200);
+    const firstSetCookie = headerOnlyLoginRes.headers.get("set-cookie") ?? "";
+    assert.ok(firstSetCookie.includes("apexbook_admin_session="));
+    assert.ok(firstSetCookie.includes("HttpOnly"));
+    assert.ok(firstSetCookie.includes("SameSite=Strict"));
+    assert.ok(
+      !firstSetCookie.includes("Secure"),
+      "Direct HTTP server with TRUST_PROXY=false must not blindly trust spoofed X-Forwarded-Proto"
+    );
+    const firstCookiePair = firstSetCookie.split(";")[0] ?? "";
+
+    // 4. Session rotation: re-authenticating with an existing cookie revokes the old cookie token
+    const rotatedLoginRes = await apiRequest<AdminSessionStatusResponse>("/api/admin/session", {
+      method: "POST",
+      headers: { Cookie: firstCookiePair },
+      body: JSON.stringify({ adminKey: TEST_ADMIN_API_KEY })
+    });
+    assert.equal(rotatedLoginRes.status, 200);
+    const secondCookiePair = (rotatedLoginRes.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    assert.notEqual(firstCookiePair, secondCookiePair);
+
+    const oldCookieCheck = await apiRequest<AdminSessionStatusResponse>("/api/admin/session", {
+      headers: { Cookie: firstCookiePair }
+    });
+    assert.equal(oldCookieCheck.body.authenticated, false, "Rotated-out session must be revoked");
+
+    const newCookieCheck = await apiRequest<AdminSessionStatusResponse>("/api/admin/session", {
+      headers: { Cookie: secondCookiePair }
+    });
+    assert.equal(newCookieCheck.body.authenticated, true, "Fresh rotated session must remain valid");
+
+    // 5. Unconfigured ADMIN_API_KEY and key rotation immediately invalidate sessions
+    const prevAdminKey = process.env.ADMIN_API_KEY;
+    try {
+      delete process.env.ADMIN_API_KEY;
+      const unconfiguredPost = await apiRequest<ApiErrorResponse>("/api/admin/session", {
+        method: "POST",
+        body: JSON.stringify({ adminKey: TEST_ADMIN_API_KEY })
+      });
+      assert.equal(unconfiguredPost.status, 401);
+      assert.equal(unconfiguredPost.body.error, "UNAUTHORIZED");
+
+      // Rotate to a new key: session minted under the old key must fail closed
+      process.env.ADMIN_API_KEY = randomBytes(24).toString("hex");
+      const rotatedKeyCheck = await apiRequest<AdminSessionStatusResponse>("/api/admin/session", {
+        headers: { Cookie: secondCookiePair }
+      });
+      assert.equal(
+        rotatedKeyCheck.body.authenticated,
+        false,
+        "Sessions minted under a previous ADMIN_API_KEY must be invalidated upon key rotation"
+      );
+    } finally {
+      if (prevAdminKey === undefined) {
+        delete process.env.ADMIN_API_KEY;
+      } else {
+        process.env.ADMIN_API_KEY = prevAdminKey;
+      }
+    }
+
+    // 6. Brute-force throttling on POST /api/admin/session returns 429 RATE_LIMITED after threshold
+    clearAllAdminAuthRateLimits();
+    try {
+      for (let attempt = 0; attempt < MAX_FAILED_ADMIN_AUTH_ATTEMPTS; attempt++) {
+        const failedAttempt = await apiRequest<ApiErrorResponse>("/api/admin/session", {
+          method: "POST",
+          body: JSON.stringify({ adminKey: `invalid-guess-${attempt}` })
+        });
+        assert.equal(failedAttempt.status, 401);
+      }
+
+      const rateLimitedRes = await apiRequest<ApiErrorResponse>("/api/admin/session", {
+        method: "POST",
+        body: JSON.stringify({ adminKey: TEST_ADMIN_API_KEY })
+      });
+      assert.equal(rateLimitedRes.status, 429);
+      assert.equal(rateLimitedRes.body.error, "RATE_LIMITED");
+      assert.ok(rateLimitedRes.headers.get("retry-after"), "429 response must include Retry-After");
+    } finally {
+      clearAllAdminAuthRateLimits();
     }
   });
 });
